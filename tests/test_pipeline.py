@@ -244,3 +244,19 @@ def test_run_time_limit(loaded):
     assert db.val("SELECT count(*) FROM update_log WHERE status='error'") == 0
     assert "tempo massimo" in db.val("SELECT message FROM update_log WHERE status='partial' ORDER BY id DESC LIMIT 1")
     sy.api.deadline = time.monotonic() + 3600
+
+
+def test_get_state_psycopg_types():
+    """psycopg restituisce il JSONB già decodificato: una data ISO arriva come str semplice."""
+    from jdb.db import get_state
+
+    class Stub:
+        def __init__(self, v):
+            self.v = v
+
+        def val(self, *a):
+            return self.v
+    assert get_state(Stub("2026-11-26T00:10:00+00:00"), "k") == "2026-11-26T00:10:00+00:00"
+    assert get_state(Stub({"J1": [98]}), "k") == {"J1": [98]}
+    assert get_state(Stub(3), "k") == 3
+    assert get_state(Stub(None), "k", 0) == 0

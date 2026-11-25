@@ -103,7 +103,14 @@ def get_state(db, key: str, default: Any = None) -> Any:
     v = db.val("SELECT value FROM sync_state WHERE key = %s", (key,))
     if v is None:
         return default
-    return json.loads(v) if isinstance(v, str) else v
+    # psycopg restituisce già il JSON decodificato: una stringa JSON arriva come str normale
+    # (es. una data ISO), quindi si decodifica solo se è davvero JSON non ancora interpretato
+    if isinstance(v, str):
+        try:
+            return json.loads(v)
+        except ValueError:
+            return v
+    return v
 
 
 def set_state(db, key: str, value: Any) -> None:
