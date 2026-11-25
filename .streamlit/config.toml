@@ -1,0 +1,11 @@
+# La dashboard ascolta solo sul tuo computer: nessuno dalla rete può aprirla.
+[server]
+address = "127.0.0.1"
+headless = true
+
+[browser]
+gatherUsageStats = false
+serverAddress = "localhost"
+
+[theme]
+base = "dark"

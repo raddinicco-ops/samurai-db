@@ -1,0 +1,8 @@
+# Tutto: aggiornamenti + modelli + dashboard (sul tuo PC)
+-r requirements-worker.txt
+pandas>=2.1
+numpy>=1.26
+scipy>=1.11
+scikit-learn>=1.3
+streamlit>=1.36
+pytest>=8

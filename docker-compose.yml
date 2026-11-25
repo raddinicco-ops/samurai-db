@@ -1,0 +1,28 @@
+# Modalità 100% locale (alternativa al cloud): Postgres + aggiornatore sul tuo PC o Raspberry Pi.
+# Avvio: docker compose up -d     (si riavvia da solo all'accensione del computer)
+# In .env metti: DATABASE_URL=postgresql://jdb:CAMBIA_PASSWORD@localhost:5432/jdb
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: jdb
+      POSTGRES_PASSWORD: ${LOCAL_DB_PASSWORD:-CAMBIA_PASSWORD}
+      POSTGRES_DB: jdb
+    ports:
+      - "127.0.0.1:5432:5432"   # raggiungibile solo dal tuo computer
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+  updater:
+    image: python:3.12-slim
+    restart: unless-stopped
+    depends_on: [db]
+    working_dir: /app
+    volumes:
+      - ./:/app:ro
+    environment:
+      DATABASE_URL: postgresql://jdb:${LOCAL_DB_PASSWORD:-CAMBIA_PASSWORD}@db:5432/jdb
+      API_FOOTBALL_KEY: ${API_FOOTBALL_KEY}
+    command: sh -c "pip install -q -r requirements-worker.txt && python -m jdb loop"
+volumes:
+  pgdata:

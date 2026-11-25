@@ -1,0 +1,26 @@
+name: live
+# Durante le fasce orarie delle partite giapponesi (13:00-21:40 ora di Tokyo = 04:00-12:40 UTC)
+# controlla ogni 20 minuti. Se non ci sono partite in corso non usa richieste API.
+on:
+  schedule:
+    - cron: "7,27,47 4-12 * * *"
+  workflow_dispatch:
+concurrency:
+  group: jdb-sync
+  cancel-in-progress: false
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-worker.txt
+      - run: pip install -r requirements-worker.txt
+      - run: python -m jdb live
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}

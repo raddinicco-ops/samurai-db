@@ -1,0 +1,29 @@
+name: backup
+# Backup settimanale cifrato del database, conservato 35 giorni tra gli artifact (privati) del repository.
+on:
+  schedule:
+    - cron: "41 20 * * 0"
+  workflow_dispatch:
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Dump
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          docker run --rm -e DATABASE_URL postgres:17 \
+            sh -c 'pg_dump "$DATABASE_URL" -Fc --no-owner --exclude-table-data=raw_payloads' > jdb.dump
+          ls -lh jdb.dump
+      - name: Cifra
+        env:
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          test -n "$BACKUP_PASSPHRASE" || { echo "Imposta il secret BACKUP_PASSPHRASE"; exit 1; }
+          gpg --batch --yes --pinentry-mode loopback --passphrase "$BACKUP_PASSPHRASE" -c jdb.dump
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jdb-backup-${{ github.run_number }}
+          path: jdb.dump.gpg
+          retention-days: 35

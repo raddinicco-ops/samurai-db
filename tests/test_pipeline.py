@@ -1,0 +1,233 @@
+"""Test end-to-end su PostgreSQL reale: ingestione -> viste -> modelli -> backtest."""
+import json
+import os
+
+import numpy as np
+import pytest
+
+from jdb.api_football import ApiFootball
+from jdb.config import Settings
+from jdb.db import migrate
+from jdb.sync import Sync
+from tests.fake_api import FakeSession, FakeWorld
+from tests.psql_shim import PsqlDB
+
+
+@pytest.fixture(scope="module")
+def loaded():
+    db = PsqlDB(host=os.environ.get("PGHOST_TEST", "/tmp"), port=int(os.environ.get("PGPORT_TEST", 5433)))
+    db.run_script("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+    migrate(db)
+    s = Settings(api_key="test", daily_budget=100000, live_reserve=0, min_interval_sec=0, backfill_from_year=2022,
+                 odds_enabled=True, injuries_enabled=True, transfers_enabled=True)
+    world = FakeWorld()
+    session = FakeSession(world)
+    api = ApiFootball(db, s, session=session)
+    sy = Sync(db, s, api)
+    sy.auto()
+    sy.auto()   # secondo giro: idempotente, non deve duplicare nulla
+    return db, world, session, sy
+
+
+def test_ingestion_counts(loaded):
+    db, world, session, _ = loaded
+    n_fixtures = sum(len(v) for v in world.by_season.values())
+    assert db.val("SELECT count(*) FROM matches") == n_fixtures
+    assert db.val("SELECT count(*) FROM seasons") == 9
+    assert db.val("SELECT count(*) FROM teams") == len(world.teams)
+    # nessun duplicato negli ID esterni
+    assert db.val("SELECT count(*) FROM (SELECT entity_type, entity_id FROM external_ids "
+                  "GROUP BY 1,2 HAVING count(*)>1) x") == 0
+    played = sum(1 for it in world.fixtures.values() if "_details" in it)
+    assert db.val("SELECT count(*) FROM matches WHERE has_events AND has_lineups AND has_team_stats "
+                  "AND has_player_stats") == played
+    # 20 partite per richiesta di dettaglio
+    detail_calls = [c for c in session.calls if c[0] == "fixtures" and "ids" in c[1]]
+    assert len(detail_calls) == int(np.ceil(played / 20))
+    errors = db.q("SELECT job, message FROM update_log WHERE status='error'")
+    assert errors == [], errors
+
+
+def test_match_details(loaded):
+    db, world, _, _ = loaded
+    fid, item = next((k, v) for k, v in world.fixtures.items() if "_details" in v)
+    mid = db.val("SELECT entity_id FROM external_ids WHERE entity_type='match' AND external_id=%s", (str(fid),))
+    m = db.one("SELECT * FROM v_matches WHERE id=%s", (mid,))
+    assert m["home_goals"] == item["goals"]["home"] and m["ht_home"] == item["score"]["halftime"]["home"]
+    assert m["sh_home"] == item["goals"]["home"] - item["score"]["halftime"]["home"]
+    assert m["referee_name"] == "Taro Yamada" and m["added_time_2h"] == 4
+    assert db.val("SELECT count(*) FROM lineup_players WHERE match_id=%s AND is_starter", (mid,)) == 22
+    assert db.val("SELECT count(*) FROM lineup_players WHERE match_id=%s AND is_captain", (mid,)) == 2
+    assert db.val("SELECT formation FROM lineups WHERE match_id=%s LIMIT 1", (mid,)) == "4-3-3"
+    st = db.one("SELECT * FROM team_match_stats WHERE match_id=%s AND team_id=%s", (mid, m["home_team_id"]))
+    assert st["red_cards"] == 0            # null della fonte -> 0 (blocco statistico presente)
+    assert st["big_chances"] is None       # non fornito: resta NULL
+    assert st["extra"]["Unknown Stat"] == 3
+    goals = db.val("SELECT count(*) FROM match_events WHERE match_id=%s AND kind='goal'", (mid,))
+    assert goals == item["goals"]["home"] + item["goals"]["away"]
+    tm = db.q("SELECT * FROM v_team_matches WHERE match_id=%s", (mid,))
+    assert len(tm) == 2 and tm[0]["fouls_suffered"] is not None
+
+
+def test_penalties_and_cup(loaded):
+    db, *_ = loaded
+    rows = db.q("SELECT * FROM v_matches WHERE status='finished_pen'")
+    for r in rows:
+        assert r["pen_home"] is not None and r["winner_team_id"] is not None
+        assert r["reg_home"] == r["reg_away"]        # pareggio ai 90'
+    # la coppa non entra nella classifica calcolata
+    assert db.val("""SELECT count(*) FROM v_standings_computed sc JOIN seasons s ON s.id=sc.season_id
+                     JOIN competitions c ON c.id=s.competition_id WHERE c.code='EC'""") == 0
+    assert db.val("SELECT count(*) FROM standings_snapshots") > 0
+
+
+def test_models_and_prediction(loaded):
+    db, *_ = loaded
+    from jdb.models.data import load_matches
+    from jdb.predict import predict_match
+    df = load_matches(db)
+    last = df[df["usable"] & (df["competition_code"] == "J1")].iloc[-1]
+    for model in ("dixon_coles", "poisson", "elo", "logistica", "forma"):
+        res = predict_match(db, int(last["match_id"]), model, df=df)
+        p = res["markets"]["1X2"]
+        assert abs(sum(p.values()) - 1) < 1e-6, model
+        assert res["reliability"] in ("alta", "media", "bassa")
+        assert res["sample"]["dati_fino_a"].startswith(str(last["kickoff_utc"])[:10])
+    res = predict_match(db, int(last["match_id"]), "dixon_coles", df=df)
+    mk = res["markets"]
+    assert mk["Over/Under 2.5"]["Over"] + mk["Over/Under 2.5"]["Under"] == pytest.approx(1)
+    assert "Calci d'angolo (totale)" in mk and "Tiri in porta (totale)" in mk
+    assert mk["Doppia chance"]["1X"] == pytest.approx(mk["1X2"]["1"] + mk["1X2"]["X"])
+
+
+def test_home_advantage_recovered(loaded):
+    db, world, *_ = loaded
+    from jdb.models.data import load_matches
+    from jdb.models.poisson import ScoreModel
+    df = load_matches(db)
+    m = ScoreModel(xi=0.0, window_days=2000).fit(df, df["kickoff_utc"].max() + np.timedelta64(1, "D"))
+    assert 0.05 < m.fit_.home < 0.45, m.fit_.home   # vero valore simulato: 0.25
+    ext = {int(r["entity_id"]): int(r["external_id"]) for r in
+           db.q("SELECT entity_id, external_id FROM external_ids WHERE entity_type='team'")}
+    inv = {i: t for t, i in m.fit_.teams.items()}
+    est = [m.fit_.att[i] for i in range(len(inv))]
+    true = [world.teams[ext[inv[i]]]["att"] for i in range(len(inv))]
+    assert np.corrcoef(est, true)[0, 1] > 0.8
+
+
+def test_backtest_no_leakage(loaded):
+    db, *_ = loaded
+    from jdb.backtest import run_backtest
+    from jdb.models.data import load_matches
+    df = load_matches(db)
+    ids = {(r["code"], r["label"]): r["id"] for r in db.q(
+        "SELECT s.id, s.label, c.code FROM seasons s JOIN competitions c ON c.id=s.competition_id")}
+    test = [ids[("J1", "2024")], ids[("J2", "2024")]]
+    tune = [ids[("J1", "2023")], ids[("J2", "2023")]]
+    with pytest.raises(ValueError):
+        run_backtest(db, df, "poisson", test, test, save=False)
+    res = run_backtest(db, df, "dixon_coles", test, tune, save=True)
+    g = res["globale"]
+    assert g["partite"] > 100
+    # campione piccolo (180 partite): basta non essere peggio del riferimento fuori campione
+    assert g["1X2_brier"] < g["1X2_brier_riferimento"] + 0.01
+    assert "nessuna quota" in res["scommesse"]["nota"]
+    pred = res["_pred"]
+    # anti-leakage: ogni previsione usa solo partite precedenti al proprio blocco
+    assert pred["kickoff_utc"].min() >= df[df["season_id"].isin(test)]["kickoff_utc"].min()
+    for model in ("elo", "logistica", "forma"):
+        r = run_backtest(db, df, model, test, None, save=False)
+        assert r["globale"]["partite"] > 50, model
+
+
+def test_odds_csv_and_value(loaded, tmp_path):
+    db, *_ = loaded
+    from jdb.backtest import run_backtest
+    from jdb.importers import add_team_alias, import_odds_csv
+    from jdb.models.data import load_matches
+    rows = db.q("""SELECT vm.kickoff_jst, vm.home_team, vm.away_team, vm.home_team_id FROM v_matches vm
+                   WHERE competition_code='J1' AND season_label='2024' AND is_played ORDER BY kickoff_utc""")
+    add_team_alias(db, "Club Uno Alias", rows[0]["home_team_id"])
+    lines = ["Country,League,Season,Date,Time,Home,Away,HG,AG,Res,PSCH,PSCD,PSCA,AvgCH,AvgCD,AvgCA"]
+    for i, r in enumerate(rows):
+        home = "Club Uno Alias" if i == 0 else r["home_team"]
+        d = r["kickoff_jst"].strftime("%d/%m/%Y")
+        lines.append(f"Japan,J1,2024,{d},14:00,{home},{r['away_team']},0,0,D,2.40,3.30,3.00,2.30,3.20,2.90")
+    lines.append("Japan,J1,2024,01/03/2024,14:00,Squadra Inesistente,Altra,0,0,D,2,3,4,2,3,4")
+    p = tmp_path / "jpn.csv"
+    p.write_text("\n".join(lines))
+    st = import_odds_csv(db, p, "J1")
+    assert st["importate"] == len(rows) and "Squadra Inesistente" in st["squadre_sconosciute"]
+    df = load_matches(db)
+    ids = [r["id"] for r in db.q("SELECT s.id FROM seasons s JOIN competitions c ON c.id=s.competition_id "
+                                 "WHERE c.code='J1' AND s.label='2024'")]
+    res = run_backtest(db, df, "poisson", ids, None, save=False, min_edge=0.0)
+    b = res["scommesse"]
+    assert b["scommesse"] > 0 and b["partite_con_quote"] == len(rows)
+    assert b["yield"] == pytest.approx(b["profitto_unita"] / b["puntata_totale"])
+
+
+def test_live_and_budget(loaded):
+    db, world, session, sy = loaded
+    mid = db.val("SELECT id FROM matches WHERE status='finished' ORDER BY id LIMIT 1")
+    db.exec("UPDATE matches SET status='live_2h', kickoff_utc=now() - interval '70 minutes' WHERE id=%s", (mid,))
+    assert mid in sy.live_candidates()
+    n = len(session.calls)
+    sy.live()
+    assert len(session.calls) == n + 1
+    assert db.val("SELECT status FROM matches WHERE id=%s", (mid,)) == "finished"
+    # nessuna partita in corso -> nessuna richiesta
+    db.exec("UPDATE matches SET kickoff_utc = kickoff_utc - interval '3 years' WHERE id=%s", (mid,))
+    n = len(session.calls)
+    sy.live()
+    assert len(session.calls) == n
+    # budget esaurito: il ciclo termina senza errori e registra 'partial'
+    used = sy.api.used_today()
+    sy.s.daily_budget = used
+    db.exec("DELETE FROM sync_state WHERE key LIKE 'fixtures_refreshed:%%'")
+    sy.auto()
+    assert sy.api.used_today() == used
+    assert db.val("SELECT count(*) FROM update_log WHERE status='partial'") >= 1
+    assert db.val("SELECT count(*) FROM update_log WHERE status='error'") == 0
+    sy.s.daily_budget = 100000
+
+
+@pytest.mark.parametrize("page", ["Prossime partite", "Partite", "Classifiche", "Squadre", "Backtest", "Stato sistema"])
+def test_dashboard_pages(loaded, page, monkeypatch):
+    """Esegue ogni pagina della dashboard con un finto streamlit, contro il DB di test."""
+    import runpy
+    from tests import streamlit_stub
+    db, *_ = loaded
+    if page == "Prossime partite":
+        db.exec("""INSERT INTO matches(season_id, round_label, kickoff_utc, home_team_id, away_team_id, status)
+                   SELECT season_id, 'Regular Season - 99', now() + interval '1 day', home_team_id, away_team_id, 'scheduled'
+                   FROM matches WHERE status='finished' ORDER BY kickoff_utc DESC LIMIT 1""")
+    streamlit_stub.install()
+    import jdb.db
+    monkeypatch.setattr(jdb.db, "connect", lambda *a, **k: db)
+    monkeypatch.setenv("STUB_PAGE", page)
+    monkeypatch.setenv("STUB_BUTTON", "1")
+    try:
+        runpy.run_path("dashboard/app.py", run_name="__main__")
+    except streamlit_stub.StopApp:
+        pass
+
+
+def test_plan_blocked_season(loaded):
+    db, world, session, sy = loaded
+    from jdb.api_football import ApiError
+    sid = db.val("SELECT s.id FROM seasons s JOIN competitions c ON c.id=s.competition_id WHERE c.code='J2' AND s.label='2022'")
+    orig = world.handle
+
+    def handle(endpoint, params):
+        if endpoint == "fixtures" and str(params.get("season")) == "2022" and str(params.get("league")) == "99":
+            return {"errors": {"plan": "Free plans do not have access to this season"}, "response": []}
+        return orig(endpoint, params)
+    world.handle = handle
+    db.exec("DELETE FROM sync_state WHERE key=%s", (f"fixtures_refreshed:{sid}",))
+    sy.backfill_job(0)
+    assert str(sid) in db.val("SELECT value FROM sync_state WHERE key='plan_blocked'")
+    n = len(session.calls)
+    sy.backfill_job(0)
+    assert len(session.calls) == n      # non riprova una stagione bloccata
+    world.handle = orig
