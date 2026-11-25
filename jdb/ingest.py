@@ -25,11 +25,52 @@ def norm_name(name: str | None) -> str:
     return "".join(toks)
 
 
+# Cache per run: ogni comando al database da GitHub (USA) a Neon (Europa) costa ~0,1 s,
+# quindi gli ID già noti si tengono in memoria invece di richiederli ogni volta.
+class _Cache:
+    def __init__(self):
+        self.ext: dict[tuple, int] = {}          # (src, tipo, id esterno) -> id interno
+        self.preloaded: set[tuple] = set()       # (src, tipo) caricati per intero
+        self.done: set[tuple] = set()            # operazioni già fatte in questo run
+
+
+def cache(db) -> _Cache:
+    c = getattr(db, "_jdb_cache", None)
+    if c is None:
+        c = _Cache()
+        db._jdb_cache = c
+    return c
+
+
+def clear_cache(db) -> None:
+    db._jdb_cache = _Cache()
+
+
+def preload(db, src: int, *entity_types: str) -> None:
+    """Carica in memoria con UNA query tutti gli ID esterni di questi tipi."""
+    c = cache(db)
+    todo = [t for t in entity_types if (src, t) not in c.preloaded]
+    if not todo:
+        return
+    for r in db.q("SELECT entity_type, external_id, entity_id FROM external_ids WHERE source_id=%s "
+                  "AND entity_type = ANY(%s)", (src, todo)):
+        c.ext[(src, r["entity_type"], str(r["external_id"]))] = int(r["entity_id"])
+    c.preloaded.update((src, t) for t in todo)
+
+
 def find_external(db, entity_type: str, src: int, ext_id) -> int | None:
     if ext_id is None:
         return None
+    c = cache(db)
+    key = (src, entity_type, str(ext_id))
+    if key in c.ext:
+        return c.ext[key]
+    if (src, entity_type) in c.preloaded:
+        return None
     v = db.val("SELECT entity_id FROM external_ids WHERE source_id=%s AND entity_type=%s AND external_id=%s",
                (src, entity_type, str(ext_id)))
+    if v is not None:
+        c.ext[key] = int(v)
     return None if v is None else int(v)
 
 
@@ -39,14 +80,42 @@ def link_external(db, entity_type: str, entity_id: int, src: int, ext_id) -> Non
     db.exec("""INSERT INTO external_ids(entity_type, entity_id, source_id, external_id)
                VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
             (entity_type, entity_id, src, str(ext_id)))
+    cache(db).ext[(src, entity_type, str(ext_id))] = entity_id
 
 
 def add_alias(db, entity_type: str, entity_id: int, raw: str | None, src: int | None = None) -> None:
     n = norm_name(raw)
     if not n:
         return
+    key = ("alias", entity_type, entity_id, n)
+    c = cache(db)
+    if key in c.done:
+        return
     db.exec("""INSERT INTO name_aliases(entity_type, entity_id, alias_norm, alias_raw, source_id)
                VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""", (entity_type, entity_id, n, raw, src))
+    c.done.add(key)
+
+
+def _create_with_ext(db, table: str, cols: tuple, vals: tuple, entity_type: str, src: int, ext_id,
+                     alias: str | None = None) -> int:
+    """Crea entità + ID esterno + alias in un solo comando (un solo viaggio verso il database)."""
+    ph = ", ".join(["%s"] * len(cols))
+    n = norm_name(alias) if alias else ""
+    sql = (f"WITH ins AS (INSERT INTO {table}({', '.join(cols)}) VALUES ({ph}) RETURNING id), "
+           f"ext AS (INSERT INTO external_ids(entity_type, entity_id, source_id, external_id) "
+           f"SELECT %s, id, %s, %s FROM ins ON CONFLICT DO NOTHING)")
+    params = [*vals, entity_type, src, str(ext_id)]
+    if n:
+        sql += (", al AS (INSERT INTO name_aliases(entity_type, entity_id, alias_norm, alias_raw, source_id) "
+                "SELECT %s, id, %s, %s, %s FROM ins ON CONFLICT DO NOTHING)")
+        params += [entity_type, n, alias, src]
+    sql += " SELECT id FROM ins"
+    new_id = int(db.val(sql, params))
+    c = cache(db)
+    c.ext[(src, entity_type, str(ext_id))] = new_id
+    if n:
+        c.done.add(("alias", entity_type, new_id, n))
+    return new_id
 
 
 def find_by_alias(db, entity_type: str, raw: str | None) -> int | None:
@@ -67,28 +136,38 @@ def upsert_team(db, src: int, t: dict) -> int | None:
         return None
     tid = find_external(db, "team", src, t["id"])
     if tid is None:
-        tid = int(db.val("INSERT INTO teams(name, logo_url) VALUES (%s,%s) RETURNING id",
-                         (t.get("name") or f"team {t['id']}", t.get("logo"))))
-        link_external(db, "team", tid, src, t["id"])
-    else:
+        return _create_with_ext(db, "teams", ("name", "logo_url"), (t.get("name") or f"team {t['id']}", t.get("logo")),
+                                "team", src, t["id"], t.get("name"))
+    c = cache(db)
+    if ("team_upd", tid) not in c.done and t.get("name"):
         db.exec("UPDATE teams SET name=COALESCE(%s,name), logo_url=COALESCE(%s,logo_url), updated_at=now() WHERE id=%s",
                 (t.get("name"), t.get("logo"), tid))
-    add_alias(db, "team", tid, t.get("name"), src)
+        add_alias(db, "team", tid, t.get("name"), src)
+        c.done.add(("team_upd", tid))
     return tid
 
 
 def upsert_venue(db, src: int, v: dict | None) -> int | None:
     if not v or not v.get("name"):
         return None
+    c = cache(db)
+    key = ("venue_name", norm_name(v["name"]))
+    if not v.get("id") and key in c.ext:
+        return c.ext[key]
     vid = find_external(db, "venue", src, v.get("id")) if v.get("id") else None
     if vid is None and not v.get("id"):
         vid = find_by_alias(db, "venue", v["name"])
     if vid is None:
+        if v.get("id"):
+            return _create_with_ext(db, "venues", ("name", "city"), (v["name"], v.get("city")), "venue", src,
+                                    v["id"], v["name"])
         vid = int(db.val("INSERT INTO venues(name, city) VALUES (%s,%s) RETURNING id", (v["name"], v.get("city"))))
-        link_external(db, "venue", vid, src, v.get("id"))
-    else:
+    elif ("venue_upd", vid) not in c.done:
         db.exec("UPDATE venues SET city=COALESCE(%s, city) WHERE id=%s", (v.get("city"), vid))
+        c.done.add(("venue_upd", vid))
     add_alias(db, "venue", vid, v["name"], src)
+    if not v.get("id"):
+        c.ext[key] = vid
     return vid
 
 
@@ -98,11 +177,16 @@ def upsert_referee(db, src: int, raw: str | None) -> int | None:
         return None
     name, _, nat = raw.partition(",")
     name = name.strip()
+    c = cache(db)
+    key = ("referee_name", norm_name(name))
+    if key in c.ext:
+        return c.ext[key]
     rid = find_by_alias(db, "referee", name)
     if rid is None:
         rid = int(db.val("INSERT INTO referees(name, nationality) VALUES (%s,%s) RETURNING id",
                          (name, nat.strip() or None)))
         add_alias(db, "referee", rid, name, src)
+    c.ext[key] = rid
     return rid
 
 
@@ -111,12 +195,9 @@ def upsert_player(db, src: int, p: dict) -> int | None:
         return None
     pid = find_external(db, "player", src, p["id"])
     if pid is None:
-        pid = int(db.val("INSERT INTO players(name, photo_url) VALUES (%s,%s) RETURNING id",
-                         (p.get("name") or f"player {p['id']}", p.get("photo"))))
-        link_external(db, "player", pid, src, p["id"])
-        add_alias(db, "player", pid, p.get("name"), src)
-    elif p.get("photo"):
-        db.exec("UPDATE players SET photo_url=COALESCE(photo_url,%s) WHERE id=%s", (p.get("photo"), pid))
+        return _create_with_ext(db, "players", ("name", "photo_url"),
+                                (p.get("name") or f"player {p['id']}", p.get("photo")), "player", src, p["id"],
+                                p.get("name"))
     return pid
 
 
@@ -125,9 +206,8 @@ def upsert_coach(db, src: int, c: dict | None) -> int | None:
         return None
     cid = find_external(db, "coach", src, c["id"])
     if cid is None:
-        cid = int(db.val("INSERT INTO coaches(name, photo_url) VALUES (%s,%s) RETURNING id",
-                         (c.get("name") or f"coach {c['id']}", c.get("photo"))))
-        link_external(db, "coach", cid, src, c["id"])
+        cid = _create_with_ext(db, "coaches", ("name", "photo_url"), (c.get("name") or f"coach {c['id']}", c.get("photo")),
+                               "coach", src, c["id"])
     return cid
 
 
@@ -211,8 +291,12 @@ def upsert_fixture(db, src: int, item: dict, season_id: int, null_as_zero: bool 
     status = STATUS_MAP.get(st.get("short") or "", "scheduled")
     home_id = upsert_team(db, src, teams["home"])
     away_id = upsert_team(db, src, teams["away"])
+    c = cache(db)
     for tid in (home_id, away_id):
-        db.exec("INSERT INTO season_teams(season_id, team_id) VALUES (%s,%s) ON CONFLICT DO NOTHING", (season_id, tid))
+        if ("st", season_id, tid) not in c.done:
+            db.exec("INSERT INTO season_teams(season_id, team_id) VALUES (%s,%s) ON CONFLICT DO NOTHING",
+                    (season_id, tid))
+            c.done.add(("st", season_id, tid))
     venue_id = upsert_venue(db, src, fx.get("venue"))
     ref_id = upsert_referee(db, src, fx.get("referee"))
     stage, rnd = parse_round((item.get("league") or {}).get("round"))
@@ -235,8 +319,9 @@ def upsert_fixture(db, src: int, item: dict, season_id: int, null_as_zero: bool 
                x2=extra if st.get("short") in ("FT", "AET", "PEN") else None)
     mid = find_external(db, "match", src, fx["id"])
     if mid is None:
+        row["src"], row["ext"] = src, str(fx["id"])
         mid = int(db.val("""
-            INSERT INTO matches(season_id, stage, round_label, round_number, kickoff_utc, venue_id, referee_id,
+            WITH ins AS (INSERT INTO matches(season_id, stage, round_label, round_number, kickoff_utc, venue_id, referee_id,
                 home_team_id, away_team_id, status, status_source, elapsed, home_goals, away_goals, ht_home, ht_away,
                 ft_home, ft_away, et_home, et_away, pen_home, pen_away, winner_team_id, awarded,
                 added_time_1h, added_time_2h)
@@ -244,8 +329,11 @@ def upsert_fixture(db, src: int, item: dict, season_id: int, null_as_zero: bool 
                 %(referee_id)s, %(home)s, %(away)s, %(status)s, %(status_source)s, %(elapsed)s, %(hg)s, %(ag)s,
                 %(hth)s, %(hta)s, %(fth)s, %(fta)s, %(eth)s, %(eta)s, %(ph)s, %(pa)s, %(winner)s, %(awarded)s,
                 %(x1)s, %(x2)s)
-            RETURNING id""", row))
-        link_external(db, "match", mid, src, fx["id"])
+            RETURNING id),
+            ext AS (INSERT INTO external_ids(entity_type, entity_id, source_id, external_id)
+                    SELECT 'match', id, %(src)s, %(ext)s FROM ins ON CONFLICT DO NOTHING)
+            SELECT id FROM ins""", row))
+        cache(db).ext[(src, "match", str(fx["id"]))] = mid
     else:
         row["id"] = mid
         db.exec("""

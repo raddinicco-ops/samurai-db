@@ -54,6 +54,7 @@ class Job:
         elif et is not None:
             self.status, self.message = "error", "".join(traceback.format_exception_only(et, ev)).strip()[:2000]
             self.db.rollback()
+            ingest.clear_cache(self.db)
         used = (self.api.calls_this_run if self.api else 0) - self.start_calls
         self.db.exec("""UPDATE update_log SET finished_at=now(), status=%s, requests_used=%s, rows_written=%s,
                         message=%s, details=%s WHERE id=%s""",
@@ -69,6 +70,8 @@ class Sync:
         self.db, self.s = db, settings
         self.api = api or ApiFootball(db, settings)
         self.src = source_id(db, "api_football")
+        ingest.clear_cache(db)
+        ingest.preload(db, self.src, "team", "player", "match", "venue", "coach", "season")
 
     # ------------------------------------------------------------------
     # 1. Scoperta competizioni e stagioni
@@ -352,6 +355,10 @@ class Sync:
 
     def auto(self) -> None:
         """Ciclo completo, in ordine di priorità. Ogni passo rispetta il budget giornaliero."""
+        self.db.exec("""UPDATE update_log SET status='error', finished_at=now(),
+                          message=COALESCE(message, 'interrotto (tempo massimo del run superato)')
+                        WHERE status='running' AND started_at < now() - interval '40 minutes'""")
+        self.db.commit()
         if not get_state(self.db, "leagues"):
             self.discover()
         self.live()

@@ -231,3 +231,16 @@ def test_plan_blocked_season(loaded):
     sy.backfill_job(0)
     assert len(session.calls) == n      # non riprova una stagione bloccata
     world.handle = orig
+
+
+def test_run_time_limit(loaded):
+    db, world, session, sy = loaded
+    import time
+    db.exec("DELETE FROM sync_state WHERE key LIKE 'fixtures_refreshed:%%'")
+    sy.api.deadline = time.monotonic() - 1      # tempo del run già scaduto
+    n = len(session.calls)
+    sy.auto()
+    assert len(session.calls) == n             # nessuna nuova richiesta
+    assert db.val("SELECT count(*) FROM update_log WHERE status='error'") == 0
+    assert "tempo massimo" in db.val("SELECT message FROM update_log WHERE status='partial' ORDER BY id DESC LIMIT 1")
+    sy.api.deadline = time.monotonic() + 3600

@@ -34,6 +34,9 @@ class ApiFootball:
         self.src = source_id(db, "api_football")
         self._last_call = 0.0
         self.calls_this_run = 0
+        # oltre questo tempo non si avviano nuove richieste: il run si chiude in ordine prima
+        # del limite di GitHub Actions e riprende al run successivo
+        self.deadline = time.monotonic() + settings.run_time_limit_sec
 
     # -- budget -----------------------------------------------------------
     def used_today(self) -> int:
@@ -57,6 +60,8 @@ class ApiFootball:
     # -- chiamate ---------------------------------------------------------
     def get(self, endpoint: str, params: dict | None = None, reserve: int = 0) -> dict:
         params = params or {}
+        if time.monotonic() > self.deadline:
+            raise BudgetExhausted("tempo massimo del run raggiunto: si riprende al prossimo run")
         if self.remaining(reserve) <= 0:
             raise BudgetExhausted(f"budget giornaliero esaurito (riserva {reserve})")
         wait = self.s.min_interval_sec - (time.monotonic() - self._last_call)

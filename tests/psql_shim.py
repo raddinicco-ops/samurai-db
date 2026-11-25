@@ -81,7 +81,10 @@ class PsqlDB:
                                       stderr=self._err, text=True, bufsize=1)
         self._proc.stdin.write("SET client_min_messages = warning;\n")
 
+    roundtrips = 0
+
     def _run(self, sql: str) -> str:
+        PsqlDB.roundtrips += 1
         if self._proc is None or self._proc.poll() is not None:
             self._start()
         marker = "__JDB_EOF__"
@@ -110,6 +113,14 @@ class PsqlDB:
         if not returns:
             self._run(s + ";")
             return []
+        if head.startswith("WITH") and re.search(r"\b(INSERT|UPDATE|DELETE)\b", s, re.I):
+            # un WITH che modifica dati non può stare dentro un altro WITH: output CSV con intestazione
+            import csv, io
+            out = self._run("\\pset format csv\n\\pset tuples_only off\n" + s +
+                            ";\n\\pset format unaligned\n\\pset tuples_only on\nSELECT 1 WHERE false;")
+            rows = list(csv.DictReader(io.StringIO(out)))
+            return [{k: (int(v) if v.lstrip("-").isdigit() else (None if v == "" else v)) for k, v in r.items()}
+                    for r in rows]
         out = self._run(f"WITH __t AS ({s}) SELECT COALESCE(json_agg(__t), '[]') FROM __t;")
         rows = json.loads(out.strip() or "[]")
         return [{k: _conv(v) for k, v in r.items()} for r in rows]

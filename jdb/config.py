@@ -66,6 +66,8 @@ class Settings:
     # API-Football spesso restituisce null per i conteggi pari a zero (es. cartellini rossi)
     stats_null_as_zero: bool = field(default_factory=lambda: _bool("STATS_NULL_AS_ZERO", True))
     fixtures_refresh_hours: int = field(default_factory=lambda: _int("FIXTURES_REFRESH_HOURS", 12))
+    # durata massima di un run (secondi); il workflow GitHub ha un limite di 25 minuti
+    run_time_limit_sec: int = field(default_factory=lambda: _int("RUN_TIME_LIMIT_SEC", 900))
 
     def league_overrides(self) -> dict[str, list[int]]:
         out: dict[str, list[int]] = {}
