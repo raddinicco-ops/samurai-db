@@ -194,7 +194,7 @@ def test_live_and_budget(loaded):
 
 
 @pytest.mark.parametrize("page", ["Prossime partite", "Betmaker", "Partite", "Classifiche", "Squadre", "Arbitri",
-                                  "News", "Backtest", "Stato sistema"])
+                                  "News", "Backtest", "Stato sistema", "Bet history"])
 def test_dashboard_pages(loaded, page, monkeypatch):
     """Esegue ogni pagina della dashboard con un finto streamlit, contro il DB di test."""
     import runpy
@@ -341,3 +341,44 @@ def test_betmaker():
     slip = build_slip([pick_for_match(base, "Prudente"), pick_for_match({**base, "odds": odds}, "Equilibrato")])
     assert slip["selezioni"] == 2 and abs(slip["probabilita_multipla"] - 0.8 * 0.58) < 1e-9
     assert "quota_multipla" not in slip                    # una selezione senza quota
+
+
+def test_bets_settlement(loaded):
+    db, *_ = loaded
+    from jdb import bets as B
+    m = db.one("""SELECT id, reg_home, reg_away, ht_home, ht_away FROM v_matches
+                  WHERE status='finished' AND reg_home > reg_away ORDER BY id LIMIT 1""")
+    tot = int(m["reg_home"] + m["reg_away"])
+    win = B.add_bet(db, 10, [{"match_id": m["id"], "market": "1X2", "selection": "1", "odds": 2.0},
+                             {"match_id": m["id"], "market": "Over/Under", "selection": "Over", "line": tot - 0.5,
+                              "odds": 1.5}])
+    lose = B.add_bet(db, 5, [{"match_id": m["id"], "market": "Doppia chance", "selection": "X2", "odds": 2.2}])
+    void = B.add_bet(db, 4, [{"match_id": m["id"], "market": "Over/Under", "selection": "Under", "line": float(tot),
+                              "odds": 1.9}])
+    manual = B.add_bet(db, 3, [{"description": "Inter - Milan", "market": "1X2", "selection": "1", "odds": 2.5}])
+    st = {r["id"]: r for r in db.q("SELECT id, status, payout FROM bets")}
+    assert st[win]["status"] == "won" and float(st[win]["payout"]) == 30.0
+    assert st[lose]["status"] == "lost" and float(st[lose]["payout"]) == 0
+    assert st[void]["status"] == "void" and float(st[void]["payout"]) == 4.0
+    assert st[manual]["status"] == "pending"
+    sel = db.val("SELECT id FROM bet_selections WHERE bet_id=%s", (manual,))
+    B.set_selection_manual(db, sel, "won")
+    assert db.val("SELECT status FROM bets WHERE id=%s", (manual,)) == "won"
+    B.set_manual(db, lose, "cashout", 3.0)
+    assert float(db.val("SELECT payout FROM bets WHERE id=%s", (lose,))) == 3.0
+    B.set_manual(db, lose, None)
+    assert db.val("SELECT status FROM bets WHERE id=%s", (lose,)) == "lost"
+    sm = B.summary(db.q("SELECT * FROM bets"))
+    assert sm["puntato"] == 22 and sm["incassato"] == 30 + 0 + 4 + 7.5
+    # partita futura -> in attesa; rinviata -> nulla
+    fut = db.val("SELECT id FROM matches WHERE status='scheduled' LIMIT 1")
+    if fut:
+        b = B.add_bet(db, 2, [{"match_id": fut, "market": "1X2", "selection": "X", "odds": 3.1}])
+        assert db.val("SELECT status FROM bets WHERE id=%s", (b,)) == "pending"
+        db.exec("UPDATE matches SET status='postponed' WHERE id=%s", (fut,))
+        B.settle_all(db)
+        assert db.val("SELECT status FROM bets WHERE id=%s", (b,)) == "void"
+        db.exec("UPDATE matches SET status='scheduled' WHERE id=%s", (fut,))
+    assert B.normalize_pick("Over/Under 2.5", "Over") == ("Over/Under", "Over", 2.5)
+    assert B.normalize_pick("Calci d'angolo (totale)", "Under 9.5") == ("Calci d'angolo (totale)", "Under", 9.5)
+    assert B.normalize_pick("Gol primo tempo", "Over 0.5") == ("Gol primo tempo", "Over", 0.5)

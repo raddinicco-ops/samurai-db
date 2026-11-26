@@ -67,6 +67,12 @@ class Elem(_Ctx):
     def tabs(self, names):
         return [Elem() for _ in names]
 
+    def form(self, *a, **k):
+        return Elem()
+
+    def form_submit_button(self, *a, **k):
+        return os.environ.get("STUB_BUTTON") == "1"
+
     def expander(self, *a, **k):
         return Elem()
 
@@ -102,6 +108,8 @@ def install():
             setattr(mod, name, getattr(root, name))
     mod.__getattr__ = lambda name: getattr(root, name)
     mod.sidebar = Elem()
+    mod.session_state = {}
+    mod.rerun = lambda: None
     mod.cache_resource = cache
     mod.cache_data = cache
     mod.set_page_config = lambda **k: None

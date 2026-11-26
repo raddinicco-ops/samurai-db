@@ -191,6 +191,15 @@ class Sync:
             ORDER BY kickoff_utc LIMIT 60""")
         return [int(r["id"]) for r in rows]
 
+    def settle_bets(self) -> None:
+        """Aggiorna l'esito delle giocate del bet history (nessuna richiesta API)."""
+        from .bets import settle_all
+        try:
+            settle_all(self.db)
+        except Exception as e:  # il bet history non deve mai bloccare gli aggiornamenti
+            log.warning("bet history: %s", e)
+            self.db.rollback()
+
     def live(self) -> None:
         ids = self.live_candidates()
         if not ids:
@@ -199,6 +208,7 @@ class Sync:
         with Job(self.db, self.api, "live") as job:
             job.rows = self.fetch_details(ids, reserve=0)
             job.details = {"matches": len(ids)}
+        self.settle_bets()
 
     def live_reserve(self) -> int:
         """Richieste da tenere da parte per il live di oggi (giorno UTC = finestra JST intera)."""
@@ -389,4 +399,5 @@ class Sync:
         self.backfill_job(r)                        # poi lo storico
         self.details_job(r)                         # e i dettagli storici con quel che resta
         self.news_job()
+        self.settle_bets()
         self.prune()

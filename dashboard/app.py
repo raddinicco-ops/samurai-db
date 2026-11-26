@@ -57,12 +57,39 @@ def season_options():
 
 
 # ---------------------------------------------------------------------------
-if LOGO.exists():
-    st.sidebar.image(str(LOGO), use_container_width=True)
-else:
-    st.sidebar.title("⚽ Samurai DB")
-page = st.sidebar.radio("Sezione", ["Prossime partite", "Betmaker", "Partite", "Classifiche", "Squadre", "Arbitri",
-                                    "News", "Backtest", "Stato sistema"])
+st.markdown("""
+<style>
+  .block-container {padding-top: 1.6rem; max-width: 1400px;}
+  h1 {color: #2EC4B6; font-weight: 700; letter-spacing: .5px;}
+  h2, h3 {color: #F2F1EC;}
+  [data-testid="stMetric"] {background: #17302C; border: 1px solid #24463F; border-radius: 14px; padding: 12px 16px;}
+  [data-testid="stMetricLabel"] {color: #9FD8CF;}
+  [data-testid="stSidebar"] {background: #0B1715; border-right: 1px solid #1E3A34;}
+  .stTabs [data-baseweb="tab"] {font-weight: 600;}
+  .stTabs [aria-selected="true"] {color: #2EC4B6;}
+  div[data-testid="stDataFrame"] {border-radius: 12px; overflow: hidden;}
+  .pill {display:inline-block; padding:2px 10px; border-radius:999px; font-size:.8rem; font-weight:600;}
+  .won {background:#1F5F3A; color:#B8F5CF;} .lost {background:#6B1F25; color:#FFC9CD;}
+  .pending {background:#3A3F45; color:#E2E6EA;} .void {background:#3D3A22; color:#F3E7A6;}
+</style>""", unsafe_allow_html=True)
+
+PAGES = {"Prossime partite": "calendar-event", "Betmaker": "magic", "Bet history": "wallet2", "Partite": "list-ul",
+         "Classifiche": "trophy", "Squadre": "shield", "Arbitri": "person-badge", "News": "newspaper",
+         "Backtest": "graph-up", "Stato sistema": "activity"}
+with st.sidebar:
+    if LOGO.exists():
+        st.image(str(LOGO), use_container_width=True)
+    else:
+        st.title("Samurai Bets")
+    try:
+        from streamlit_option_menu import option_menu   # componente open-source (github.com/victoryhb/streamlit-option-menu)
+        page = option_menu(None, list(PAGES), icons=list(PAGES.values()), default_index=0, key="nav",
+                           styles={"container": {"background-color": "#0B1715", "padding": "0"},
+                                   "icon": {"color": "#2EC4B6", "font-size": "16px"},
+                                   "nav-link": {"font-size": "15px", "color": "#F2F1EC", "--hover-color": "#17302C"},
+                                   "nav-link-selected": {"background-color": "#2EC4B6", "color": "#0E1B19"}})
+    except ImportError:
+        page = st.radio("Sezione", list(PAGES))
 model = st.sidebar.selectbox("Modello pronostici", list(MODEL_NAMES), format_func=lambda k: MODEL_NAMES[k])
 st.sidebar.caption(DISCLAIMER)
 
@@ -406,6 +433,149 @@ elif page == "News":
         headlines("Emperor's Cup")
     st.caption("Titoli e link da Google News: per leggere l'articolo si apre il sito originale.")
 
+elif page == "Bet history":
+    from jdb import bets as B
+    st.title("Bet history")
+    B.settle_all(get_db())          # aggiorna subito gli esiti con gli ultimi risultati
+    rows = get_db().q("SELECT * FROM bets ORDER BY placed_at DESC, id DESC")
+    sm = B.summary(rows)
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Bilancio", f"{sm['profitto']:+.2f} €", delta=f"{sm['profitto']:+.2f} €" if sm["chiuse"] else None)
+    k2.metric("ROI", "—" if sm["roi"] is None else f"{sm['roi']:+.1%}",
+              delta=None if sm["roi"] is None else f"{sm['roi']:+.1%}")
+    k3.metric("Puntato (chiuse)", f"{sm['puntato']:.2f} €")
+    k4.metric("Vinte", "—" if sm["vinte_perc"] is None else f"{sm['vinte_perc']:.0%}")
+    k5.metric("In gioco", f"{sm['in_gioco']:.2f} €", help=f"{sm['in_attesa']} giocate in attesa")
+    if rows:
+        df = pd.DataFrame(rows)
+        for c in ("stake", "payout"):
+            df[c] = pd.to_numeric(df[c])
+        closed = df[df["status"] != "pending"].copy()
+        if not closed.empty:
+            closed["data"] = pd.to_datetime(closed["settled_at"].fillna(closed["placed_at"]), utc=True)
+            closed = closed.sort_values("data")
+            closed["bilancio"] = (closed["payout"].fillna(0) - closed["stake"]).cumsum()
+            st.markdown("**Andamento del bilancio**")
+            st.area_chart(closed.set_index("data")["bilancio"], color="#2EC4B6")
+
+    tab_list, tab_new, tab_stats = st.tabs(["Giocate", "Nuova giocata", "Analisi"])
+    with tab_new:
+        up = q("""SELECT id, kickoff_jst, competition_code, home_team, away_team FROM v_matches
+                  WHERE kickoff_utc BETWEEN now() - interval '3 days' AND now() + interval '14 days'
+                  ORDER BY kickoff_utc""")
+        mlabels = {None: "Partita fuori database (esito a mano)"}
+        mlabels.update({int(r.id): f"{pd.Timestamp(r.kickoff_jst):%d/%m %H:%M} · {r.competition_code} · "
+                                   f"{r.home_team} - {r.away_team}" for r in up.itertuples()})
+        if True:  # widget normali (non form) così l'elenco esiti si aggiorna quando cambi mercato
+            c1, c2, c3 = st.columns(3)
+            stake = c1.number_input("Puntata (€)", min_value=0.0, value=5.0, step=0.5)
+            book = c2.text_input("Bookmaker", value="")
+            nsel = c3.number_input("Numero selezioni", min_value=1, max_value=12, value=1, step=1)
+            sels = []
+            for i in range(int(nsel)):
+                st.markdown(f"**Selezione {i + 1}**")
+                a, b_, c, d, e = st.columns([3, 2, 1.3, 1, 1])
+                mid = a.selectbox("Partita", list(mlabels), format_func=mlabels.get, key=f"m{i}")
+                market = b_.selectbox("Mercato", list(B.MARKETS), key=f"k{i}")
+                opts = B.MARKETS[market]
+                sel = c.selectbox("Esito", opts, key=f"s{i}") if opts else c.text_input("Esito", key=f"s{i}")
+                line = d.number_input("Linea", min_value=0.0, value=2.5, step=0.5, key=f"l{i}") \
+                    if market in B.LINE_MARKETS else None
+                odds = e.number_input("Quota", min_value=1.01, value=1.80, step=0.05, key=f"o{i}")
+                desc = None if mid is not None else st.text_input("Descrizione partita", key=f"d{i}")
+                sels.append({"match_id": mid, "description": desc, "market": market, "selection": sel,
+                             "line": line, "odds": odds})
+            note = st.text_input("Note")
+            if st.button("Salva giocata", type="primary"):
+                try:
+                    B.add_bet(get_db(), float(stake), sels, book or None, note=note or None)
+                    st.success("Giocata salvata: l'esito si aggiorna da solo con i risultati.")
+                except ValueError as err:
+                    st.error(str(err))
+    with tab_list:
+        if not rows:
+            st.info("Nessuna giocata ancora. Aggiungila da 'Nuova giocata' o dal Betmaker.")
+        else:
+            sel_rows = get_db().q("""
+                SELECT s.bet_id, s.id AS sel_id, COALESCE(vm.home_team || ' - ' || vm.away_team, s.description, '—') AS partita,
+                       s.market, s.selection, s.line, s.odds, s.status
+                FROM bet_selections s LEFT JOIN v_matches vm ON vm.id = s.match_id ORDER BY s.bet_id, s.id""")
+            by_bet = {}
+            for r in sel_rows:
+                by_bet.setdefault(int(r["bet_id"]), []).append(r)
+            label = {"won": "VINTA", "lost": "PERSA", "pending": "IN ATTESA", "void": "NULLA", "cashout": "CASHOUT",
+                     "manual": "DA CONFERMARE"}
+            table = []
+            for r in rows:
+                ss = by_bet.get(int(r["id"]), [])
+                q_tot = 1.0
+                for x in ss:
+                    q_tot *= float(x["odds"])
+                profit = None if r["status"] == "pending" else float(r["payout"] or 0) - float(r["stake"])
+                table.append({"id": int(r["id"]), "data": pd.Timestamp(r["placed_at"]).tz_convert("Europe/Rome").strftime("%d/%m/%Y"),
+                              "esito": label.get(r["status"], r["status"]),
+                              "giocata": " + ".join(f"{x['partita']}: {x['market']} {x['selection']}"
+                                                    f"{'' if x['line'] is None else ' ' + str(float(x['line']))} @{float(x['odds']):.2f}"
+                                                    for x in ss),
+                              "puntata": float(r["stake"]), "quota": round(q_tot, 2),
+                              "vincita potenziale": round(float(r["stake"]) * q_tot, 2),
+                              "profitto": profit, "bookmaker": r["bookmaker"] or ""})
+            tdf = pd.DataFrame(table)
+
+            def color(row):
+                c = {"VINTA": "background-color:#123D27;color:#B8F5CF", "CASHOUT": "background-color:#123D27;color:#B8F5CF",
+                     "PERSA": "background-color:#4A1419;color:#FFC9CD",
+                     "NULLA": "background-color:#3D3A22;color:#F3E7A6"}.get(row["esito"], "")
+                return [c] * len(row)
+            st.dataframe(tdf.style.apply(color, axis=1).format({"puntata": "{:.2f} €", "vincita potenziale": "{:.2f} €",
+                                                               "profitto": lambda v: "—" if pd.isna(v) else f"{v:+.2f} €"}),
+                         hide_index=True, use_container_width=True)
+            with st.expander("Correggi o elimina una giocata"):
+                bid = st.selectbox("Giocata", tdf["id"].tolist(),
+                                   format_func=lambda i: f"#{i} · {tdf.set_index('id').loc[i, 'giocata'][:80]}")
+                c1, c2, c3 = st.columns(3)
+                forced = c1.selectbox("Esito manuale", ["automatico", "won", "lost", "void", "cashout"],
+                                      format_func={"automatico": "Automatico (dai risultati)", "won": "Vinta",
+                                                   "lost": "Persa", "void": "Nulla (rimborso)", "cashout": "Cashout"}.get)
+                cash = c2.number_input("Incasso cashout / vincita (€)", min_value=0.0, value=0.0, step=0.5)
+                if c3.button("Applica"):
+                    B.set_manual(get_db(), int(bid), None if forced == "automatico" else forced,
+                                 cash if forced in ("cashout", "won") and cash > 0 else None)
+                    st.rerun()
+                for x in by_bet.get(int(bid), []):
+                    if x["status"] == "manual":
+                        cc1, cc2 = st.columns([3, 1])
+                        res = cc1.selectbox(f"Esito di '{x['partita']}: {x['market']} {x['selection']}'",
+                                            ["won", "lost", "void"], key=f"sm{x['sel_id']}",
+                                            format_func={"won": "Vinta", "lost": "Persa", "void": "Nulla"}.get)
+                        if cc2.button("Conferma", key=f"sb{x['sel_id']}"):
+                            B.set_selection_manual(get_db(), int(x["sel_id"]), res)
+                            st.rerun()
+                if st.button("Elimina giocata", type="secondary"):
+                    B.delete_bet(get_db(), int(bid))
+                    st.rerun()
+    with tab_stats:
+        if rows:
+            st_rows = pd.DataFrame(get_db().q("""
+                SELECT s.market AS mercato, count(*) AS selezioni,
+                       count(*) FILTER (WHERE s.status = 'won') AS vinte,
+                       count(*) FILTER (WHERE s.status = 'lost') AS perse,
+                       round(avg(s.odds)::numeric, 2) AS quota_media
+                FROM bet_selections s GROUP BY s.market ORDER BY selezioni DESC"""))
+            st.markdown("**Per mercato (selezioni)**")
+            st.dataframe(st_rows, hide_index=True, use_container_width=True)
+            mdf = pd.DataFrame(rows)
+            mdf = mdf[mdf["status"] != "pending"]
+            if not mdf.empty:
+                mdf["mese"] = pd.to_datetime(mdf["placed_at"], utc=True).dt.strftime("%Y-%m")
+                mdf["profitto"] = pd.to_numeric(mdf["payout"]).fillna(0) - pd.to_numeric(mdf["stake"])
+                st.markdown("**Profitto per mese**")
+                st.bar_chart(mdf.groupby("mese")["profitto"].sum(), color="#2EC4B6")
+                bk = mdf.groupby(mdf["bookmaker"].fillna("—"))["profitto"].agg(["count", "sum"]).rename(
+                    columns={"count": "giocate", "sum": "profitto"})
+                st.markdown("**Per bookmaker**")
+                st.dataframe(bk, use_container_width=True)
+
 elif page == "Betmaker":
     from jdb.betmaker import PROFILES, build_slip, pick_for_match
     st.title("Betmaker")
@@ -427,6 +597,7 @@ elif page == "Betmaker":
                 "Equilibrato": "Tutti i mercati principali, probabilità tra 55% e 80%.",
                 "Aggressivo": "Anche esiti meno probabili e partite con pochi dati, quote più alte."}[profile])
     if st.button("Genera giocata", disabled=not chosen):
+        st.session_state["bm_picks"] = None
         picks = []
         with st.spinner("Calcolo le probabilità per ogni partita…"):
             for mid in chosen:
@@ -442,6 +613,7 @@ elif page == "Betmaker":
                          "valore atteso": pct(c["valore_atteso"]) if c and c["valore_atteso"] is not None else "—",
                          "affidabilità": p["affidabilita"], "perché": p["motivo"]})
         st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+        st.session_state["bm_picks"] = picks
         slip = build_slip(picks)
         if slip["selezioni"]:
             m1, m2, m3 = st.columns(3)
@@ -456,6 +628,35 @@ elif page == "Betmaker":
                        "multipla; le singole sono più controllabili.")
         else:
             st.warning("Nessuna giocata proposta con questo profilo: prova un altro profilo o altre partite.")
+    saved = [p for p in (st.session_state.get("bm_picks") or []) if p.get("scelta")]
+    if saved:
+        from jdb import bets as B
+        with st.expander("Salva nel Bet history"):
+            st.caption("Inserisci la quota reale del tuo bookmaker per ogni selezione (di default la quota equa).")
+            with st.form("save_bm"):
+                c1, c2, c3 = st.columns(3)
+                stake = c1.number_input("Puntata (€)", min_value=0.0, value=5.0, step=0.5)
+                book = c2.text_input("Bookmaker")
+                as_multi = c3.radio("Come", ["Multipla", "Singole"], horizontal=True)
+                sels = []
+                for i, p in enumerate(saved):
+                    c = p["scelta"]
+                    market, sel, line = B.normalize_pick(c["mercato"], c["esito"])
+                    odds = st.number_input(f"{p['partita']} · {c['mercato']} {c['esito']}", min_value=1.01,
+                                           value=float(max(1.01, round(c["quota"] or c["quota_equa"], 2))),
+                                           step=0.05, key=f"bmq{i}")
+                    sels.append({"match_id": p["match_id"], "market": market, "selection": sel, "line": line,
+                                 "odds": odds})
+                if st.form_submit_button("Salva"):
+                    try:
+                        if as_multi == "Multipla":
+                            B.add_bet(get_db(), float(stake), sels, book or None, source="betmaker")
+                        else:
+                            for x in sels:
+                                B.add_bet(get_db(), float(stake), [x], book or None, source="betmaker")
+                        st.success("Salvato nel Bet history.")
+                    except ValueError as err:
+                        st.error(str(err))
 
 elif page == "Backtest":
     st.title("Backtest dei modelli")

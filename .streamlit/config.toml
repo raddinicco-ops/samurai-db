@@ -7,5 +7,10 @@ headless = true
 gatherUsageStats = false
 serverAddress = "localhost"
 
+# Colori del logo Samurai Bets
 [theme]
 base = "dark"
+primaryColor = "#2EC4B6"
+backgroundColor = "#0E1B19"
+secondaryBackgroundColor = "#17302C"
+textColor = "#F2F1EC"
