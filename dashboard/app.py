@@ -113,6 +113,31 @@ def cached_prediction(match_id: int, model_name: str):
     return predict_match(get_db(), match_id, model_name, df=matches_df())
 
 
+def publish_to_channel(items: list[dict], note: str = "") -> str | None:
+    """Pubblica la schedina (grafica + testo) sul canale Telegram. Restituisce un errore o None."""
+    from jdb.graphics import slip_image
+    from jdb.telegram import Telegram, esc
+    tg = Telegram()
+    if not (tg.token and tg.channel_id):
+        return "Telegram non configurato: servono TELEGRAM_BOT_TOKEN e TELEGRAM_CHANNEL_ID nel file .env"
+    tot = 1.0
+    for it in items:
+        tot *= float(it["quota"])
+    png = slip_image(items, total_odds=tot if len(items) > 1 else None)
+    lines = ["🎯 <b>Schedina Samurai Bets</b>"] + [
+        f"• {esc(it['partita'])}: {esc(it['mercato'])} <b>{esc(it['esito'])}</b> @{float(it['quota']):.2f}" for it in items]
+    if len(items) > 1:
+        lines.append(f"Quota totale <b>{tot:.2f}</b>")
+    if note:
+        lines.append(esc(note))
+    lines.append("<i>Gioca responsabilmente · 18+</i>")
+    try:
+        tg.send_photo(png, "\n".join(lines)[:1000], chat_id=tg.channel_id)
+    except Exception as e:
+        return f"Invio non riuscito: {e}"
+    return None
+
+
 def show_prediction(match_id: int):
     with st.spinner("Stimo il modello con i soli dati precedenti alla partita…"):
         res = cached_prediction(match_id, model)
@@ -550,10 +575,18 @@ elif page == "Bet history":
                 sels.append({"match_id": mid, "description": desc, "market": market, "selection": sel,
                              "line": line, "odds": odds})
             note = st.text_input("Note")
+            publish = st.checkbox("Pubblica sul canale Telegram", value=False, key="pub_new")
             if st.button("Salva giocata", type="primary"):
                 try:
                     B.add_bet(get_db(), float(stake), sels, book or None, note=note or None)
                     st.success("Giocata salvata: l'esito si aggiorna da solo con i risultati.")
+                    if publish:
+                        items = [{"partita": (mlabels[x["match_id"]].split(" · ")[-1] if x["match_id"] else (x["description"] or "—")),
+                                  "mercato": x["market"],
+                                  "esito": x["selection"] + ("" if x["line"] is None else f" {x['line']}"),
+                                  "quota": x["odds"]} for x in sels]
+                        err = publish_to_channel(items, note or "")
+                        st.error(err) if err else st.success("Pubblicata sul canale Telegram.")
                 except ValueError as err:
                     st.error(str(err))
     with tab_list:
@@ -737,7 +770,9 @@ elif page == "Betmaker":
                 stake = c1.number_input("Puntata (€)", min_value=0.0, value=5.0, step=0.5)
                 book = c2.text_input("Bookmaker")
                 as_multi = c3.radio("Come", ["Multipla", "Singole"], horizontal=True)
+                publish = st.checkbox("Pubblica sul canale Telegram", value=False)
                 sels = []
+                pub_items = []
                 for i, p in enumerate(saved):
                     c = p["scelta"]
                     market, sel, line = B.normalize_pick(c["mercato"], c["esito"])
@@ -746,6 +781,9 @@ elif page == "Betmaker":
                                            step=0.05, key=f"bmq{i}")
                     sels.append({"match_id": p["match_id"], "market": market, "selection": sel, "line": line,
                                  "odds": odds})
+                    pub_items.append({"partita": p["partita"].split(" · ")[-1], "mercato": c["mercato"],
+                                      "esito": c["esito"], "quota": odds,
+                                      "orario": " · ".join(p["partita"].split(" · ")[:2]) + " JST"})
                 if st.form_submit_button("Salva"):
                     try:
                         if as_multi == "Multipla":
@@ -754,6 +792,9 @@ elif page == "Betmaker":
                             for x in sels:
                                 B.add_bet(get_db(), float(stake), [x], book or None, source="betmaker")
                         st.success("Salvato nel Bet history.")
+                        if publish:
+                            err = publish_to_channel(pub_items)
+                            st.error(err) if err else st.success("Pubblicata sul canale Telegram.")
                     except ValueError as err:
                         st.error(str(err))
 
