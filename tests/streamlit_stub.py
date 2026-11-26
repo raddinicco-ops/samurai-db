@@ -52,6 +52,9 @@ class Elem(_Ctx):
     def select_slider(self, label, options, value=None, **k):
         return value if value is not None else options[0]
 
+    def number_input(self, label, *a, value=None, **k):
+        return value if value is not None else (k.get("min_value") or 0)
+
     def text_input(self, *a, **k):
         return ""
 

@@ -1,9 +1,9 @@
 name: live
-# Durante le fasce orarie delle partite giapponesi (13:00-21:40 ora di Tokyo = 04:00-12:40 UTC)
-# controlla ogni 20 minuti. Se non ci sono partite in corso non usa richieste API.
+# Durante le fasce orarie delle partite giapponesi (12:00-21:40 ora di Tokyo = 03:00-12:40 UTC)
+# controlla ogni 20 minuti (da circa 1 ora prima: formazioni ufficiali). Se non ci sono partite in corso non usa richieste API.
 on:
   schedule:
-    - cron: "7,27,47 4-12 * * *"
+    - cron: "7,27,47 3-12 * * *"
   workflow_dispatch:
 concurrency:
   group: jdb-sync

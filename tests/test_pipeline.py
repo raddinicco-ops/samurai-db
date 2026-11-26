@@ -19,7 +19,8 @@ def loaded():
     db.run_script("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
     migrate(db)
     s = Settings(api_key="test", daily_budget=100000, live_reserve=0, min_interval_sec=0, backfill_from_year=2022,
-                 odds_enabled=True, injuries_enabled=True, transfers_enabled=True)
+                 odds_enabled=True, injuries_enabled=True, transfers_enabled=True,
+                 news_enabled=False)
     world = FakeWorld()
     session = FakeSession(world)
     api = ApiFootball(db, s, session=session)
@@ -192,7 +193,8 @@ def test_live_and_budget(loaded):
     sy.s.daily_budget = 100000
 
 
-@pytest.mark.parametrize("page", ["Prossime partite", "Partite", "Classifiche", "Squadre", "Backtest", "Stato sistema"])
+@pytest.mark.parametrize("page", ["Prossime partite", "Betmaker", "Partite", "Classifiche", "Squadre", "Arbitri",
+                                  "News", "Backtest", "Stato sistema"])
 def test_dashboard_pages(loaded, page, monkeypatch):
     """Esegue ogni pagina della dashboard con un finto streamlit, contro il DB di test."""
     import runpy
@@ -260,3 +262,82 @@ def test_get_state_psycopg_types():
     assert get_state(Stub({"J1": [98]}), "k") == {"J1": [98]}
     assert get_state(Stub(3), "k") == 3
     assert get_state(Stub(None), "k", 0) == 0
+
+
+def test_referee_stats(loaded):
+    db, *_ = loaded
+    from jdb.analysis import referee_matches, referee_stats
+    rs = referee_stats(db)
+    assert len(rs) == 1 and rs.iloc[0]["arbitro"] == "Taro Yamada"
+    r = rs.iloc[0]
+    played = db.val("SELECT count(*) FROM v_matches WHERE is_played AND NOT awarded")
+    assert r["partite"] == played
+    assert r["partite_con_statistiche"] > 0 and r["gialli_media"] >= 0
+    assert r["rigori_per_partita"] == 0           # nessun rigore nei dati simulati
+    assert len(referee_stats(db, competition="EC")) == 1
+    assert len(referee_matches(db, int(r["referee_id"]), limit=5)) == 5
+
+
+RSS = """<?xml version="1.0"?><rss><channel>
+<item><title>{team} striker out for six weeks with knee injury - Japan Times</title>
+<link>https://example.org/a1</link><pubDate>Wed, 25 Nov 2026 08:00:00 GMT</pubDate>
+<source url="https://japantimes.co.jp">Japan Times</source></item>
+<item><title>Generic J.League roundup - Some Site</title><link>https://example.org/a2</link>
+<pubDate>Tue, 24 Nov 2026 08:00:00 GMT</pubDate><source url="https://x">Some Site</source></item>
+</channel></rss>"""
+
+
+def test_news(loaded):
+    db, *_ = loaded
+    from jdb.news import CATEGORIES, fetch_news, parse_rss
+    team = db.one("SELECT id, name FROM teams ORDER BY id LIMIT 1")
+    xml = RSS.format(team=team["name"])
+    items = parse_rss(xml)
+    assert items[0]["title"].endswith("knee injury") and items[0]["source"] == "Japan Times"
+    assert items[0]["published_at"].year == 2026
+
+    class R:
+        status_code = 200
+        text = xml
+
+        def raise_for_status(self):
+            pass
+
+    class S:
+        def get(self, url, **k):
+            return R()
+    fetch_news(db, S(), days=3650)
+    rows = db.q("SELECT * FROM news ORDER BY url")
+    assert len(rows) == 2                                  # deduplicati per link
+    assert rows[0]["team_id"] == team["id"] and rows[1]["team_id"] is None
+    assert rows[0]["category"] in CATEGORIES
+
+
+def test_referee_danger(loaded):
+    import pandas as pd
+    from jdb.analysis import referee_danger
+    rs = pd.DataFrame({"arbitro": list("ABCDEFGHIJK"), "partite_con_statistiche": [30] * 10 + [2],
+                       "gialli_media": [2.0, 2.5, 3.0, 3.2, 3.5, 3.8, 4.0, 4.4, 4.8, 5.5, 9.0],
+                       "rossi_media": [0, 0, 0.1, 0, 0.1, 0, 0.2, 0.1, 0.2, 0.3, 1.0]})
+    d = referee_danger(rs).set_index("arbitro")
+    assert d.loc["A", "pericolosita"] == 1 and d.loc["J", "pericolosita"] == 10
+    assert pd.isna(d.loc["K", "pericolosita"])            # troppe poche partite: nessun voto
+
+
+def test_betmaker():
+    from jdb.betmaker import build_slip, pick_for_match
+    mk = {"1X2": {"1": 0.55, "X": 0.25, "2": 0.20}, "Doppia chance": {"1X": 0.80, "12": 0.75, "X2": 0.45},
+          "Over/Under 2.5": {"Over": 0.58, "Under": 0.42}, "Gol/NoGol": {"Gol": 0.52, "NoGol": 0.48},
+          "Risultato esatto (top 10)": {"1-0": 0.12}}
+    base = {"label": "A - B", "reliability": "alta", "markets": mk, "odds": []}
+    p = pick_for_match(base, "Prudente")
+    assert p["scelta"]["mercato"] == "Doppia chance" and p["scelta"]["esito"] == "1X"
+    p = pick_for_match(base, "Equilibrato")
+    assert p["scelta"]["prob"] <= 0.80 and p["scelta"]["mercato"] != "Risultato esatto (top 10)"
+    odds = [{"mercato": "Over/Under 2.5", "esito": "Over", "quota_media": 2.0}]
+    p = pick_for_match({**base, "odds": odds}, "Equilibrato")
+    assert p["scelta"]["esito"] == "Over" and abs(p["scelta"]["valore_atteso"] - 0.16) < 1e-9
+    assert pick_for_match({**base, "reliability": "bassa"}, "Prudente")["scelta"] is None
+    slip = build_slip([pick_for_match(base, "Prudente"), pick_for_match({**base, "odds": odds}, "Equilibrato")])
+    assert slip["selezioni"] == 2 and abs(slip["probabilita_multipla"] - 0.8 * 0.58) < 1e-9
+    assert "quota_multipla" not in slip                    # una selezione senza quota

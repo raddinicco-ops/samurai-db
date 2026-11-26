@@ -59,6 +59,7 @@ class Settings:
     league_ids_override: str = field(default_factory=lambda: os.environ.get("LEAGUE_IDS", ""))
     odds_enabled: bool = field(default_factory=lambda: _bool("ODDS_ENABLED", True))
     injuries_enabled: bool = field(default_factory=lambda: _bool("INJURIES_ENABLED", True))
+    news_enabled: bool = field(default_factory=lambda: _bool("NEWS_ENABLED", True))
     transfers_enabled: bool = field(default_factory=lambda: _bool("TRANSFERS_ENABLED", True))
     transfers_per_run: int = field(default_factory=lambda: _int("TRANSFERS_PER_RUN", 2))
     store_raw: bool = field(default_factory=lambda: _bool("STORE_RAW", True))

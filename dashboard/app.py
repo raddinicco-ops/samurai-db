@@ -16,7 +16,9 @@ from jdb.db import connect
 from jdb.models.data import load_matches
 from jdb.predict import DISCLAIMER, MODEL_NAMES, predict_match
 
-st.set_page_config(page_title="Samurai DB", page_icon="⚽", layout="wide")
+LOGO = Path(__file__).resolve().parent / "assets" / "logo.png"
+st.set_page_config(page_title="Samurai Bets · Database", page_icon=str(LOGO) if LOGO.exists() else "⚽",
+                   layout="wide")
 
 STATUS_IT = {"scheduled": "in programma", "tbd": "da definire", "live_1h": "1° tempo", "halftime": "intervallo",
              "live_2h": "2° tempo", "live_et": "supplementari", "break_et": "pausa suppl.", "penalties": "rigori",
@@ -55,9 +57,12 @@ def season_options():
 
 
 # ---------------------------------------------------------------------------
-st.sidebar.title("⚽ Samurai DB")
-page = st.sidebar.radio("Sezione", ["Prossime partite", "Partite", "Classifiche", "Squadre", "Backtest",
-                                    "Stato sistema"])
+if LOGO.exists():
+    st.sidebar.image(str(LOGO), use_container_width=True)
+else:
+    st.sidebar.title("⚽ Samurai DB")
+page = st.sidebar.radio("Sezione", ["Prossime partite", "Betmaker", "Partite", "Classifiche", "Squadre", "Arbitri",
+                                    "News", "Backtest", "Stato sistema"])
 model = st.sidebar.selectbox("Modello pronostici", list(MODEL_NAMES), format_func=lambda k: MODEL_NAMES[k])
 st.sidebar.caption(DISCLAIMER)
 
@@ -112,7 +117,9 @@ def show_match(match_id: int):
         rows = {"1° tempo": (m["ht_home"], m["ht_away"]), "2° tempo": (m["sh_home"], m["sh_away"]),
                 "90'": (m["reg_home"], m["reg_away"]), "Supplementari": (m["et_home"], m["et_away"]),
                 "Rigori": (m["pen_home"], m["pen_away"])}
-        st.dataframe(pd.DataFrame([{"fase": k, "casa": v[0], "ospite": v[1]} for k, v in rows.items()]),
+        def fmt(x):
+            return "—" if x is None or pd.isna(x) else str(int(x))
+        st.dataframe(pd.DataFrame([{"fase": k, "casa": fmt(v[0]), "ospite": fmt(v[1])} for k, v in rows.items()]),
                      hide_index=True)
         st.write({"Stadio": m["venue_name"], "Arbitro": m["referee_name"], "Recupero 1T": m["added_time_1h"],
                   "Recupero 2T": m["added_time_2h"], "A tavolino": bool(m["awarded"]), "Spettatori": m["attendance"]})
@@ -182,6 +189,24 @@ def show_match(match_id: int):
         c2.dataframe(pm["ultime_ospite"][cols_show], hide_index=True)
         st.markdown("**Confronti diretti**")
         st.dataframe(pm["h2h"], hide_index=True) if not pm["h2h"].empty else st.caption("Nessun precedente nel database.")
+        st.markdown("**Arbitro**")
+        if pd.isna(m["referee_id"]):
+            st.caption("Arbitro non ancora designato (di solito viene comunicato a ridosso della partita).")
+        else:
+            rs = analysis.referee_danger(analysis.referee_stats(get_db(), before=pd.Timestamp(m["kickoff_utc"])))
+            rs = rs[rs["referee_id"] == int(m["referee_id"])] if not rs.empty else rs
+            if rs.empty:
+                st.caption(f"{m['referee_name']}: nessuna partita precedente nel database.")
+            else:
+                r0 = rs.iloc[0]
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Arbitro", str(m["referee_name"]))
+                c2.metric("Gialli a partita", "—" if pd.isna(r0["gialli_media"]) else f"{r0['gialli_media']:.2f}")
+                c3.metric("Rigori a partita", "—" if pd.isna(r0["rigori_per_partita"]) else f"{r0['rigori_per_partita']:.2f}")
+                c4.metric("Pericolosità (1-10)", "—" if pd.isna(r0["pericolosita"]) else int(r0["pericolosita"]))
+                st.caption(f"{int(r0['partite'])} partite dirette. Medie su {int(r0['partite_con_statistiche'])} partite con statistiche, "
+                           f"{int(r0['partite_con_eventi'])} con eventi. Over 3.5 gialli: "
+                           f"{'—' if pd.isna(r0['perc_over_3_5_gialli']) else str(r0['perc_over_3_5_gialli']) + '%'}.")
         od = q("""SELECT bookmaker, market AS mercato, selection AS esito, line AS linea, price AS quota, fetched_at AS rilevata
                   FROM odds WHERE match_id=%s ORDER BY market, selection, fetched_at""", (match_id,))
         st.markdown("**Andamento delle quote**")
@@ -292,6 +317,145 @@ elif page == "Squadre":
                       FROM transfers tr JOIN players p ON p.id=tr.player_id LEFT JOIN teams f ON f.id=tr.from_team_id
                       LEFT JOIN teams t ON t.id=tr.to_team_id WHERE tr.from_team_id=%s OR tr.to_team_id=%s
                       ORDER BY tr.transfer_date DESC NULLS LAST LIMIT 100""", (int(tid), int(tid))), hide_index=True)
+
+elif page == "Arbitri":
+    st.title("Arbitri")
+    c1, c2, c3 = st.columns(3)
+    comp = c1.selectbox("Competizione", ["Tutte", "J1", "J2", "EC"])
+    period = c2.selectbox("Periodo", ["Tutto lo storico", "Ultimi 24 mesi", "Ultimi 12 mesi"])
+    min_n = c3.number_input("Minimo partite dirette", min_value=1, value=1, step=1)
+    since = {"Ultimi 12 mesi": pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=365),
+             "Ultimi 24 mesi": pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=730)}.get(period)
+    rs = analysis.referee_stats(get_db(), None if comp == "Tutte" else comp, since=since)
+    if rs.empty:
+        st.info("Nessun arbitro nel periodo scelto: lo storico si sta ancora caricando.")
+        st.stop()
+    rs = analysis.referee_danger(rs)
+    rs = rs[rs["partite"] >= min_n].sort_values(["pericolosita", "punti_cartellino_media"], ascending=False,
+                                                na_position="last")
+    league = rs["media_generale_punti_cartellino"].dropna()
+    st.caption(f"{len(rs)} arbitri. Pericolosità 1-10 = quanto è severo con i cartellini rispetto agli altri "
+               f"(gialli + 2 x rossi a partita, corretto per il numero di partite; servono almeno 5 partite "
+               f"con statistiche). Media generale: {league.iloc[0] if len(league) else '—'} punti cartellino a partita.")
+    view = rs[["arbitro", "pericolosita", "partite", "gialli_media", "rossi_media", "punti_cartellino_media",
+               "perc_over_3_5_gialli", "gialli_casa_media", "gialli_ospite_media", "falli_media",
+               "rigori_per_partita", "gol_media", "perc_vittorie_casa", "perc_over_2_5", "partite_con_statistiche",
+               "ultima_partita"]].rename(columns={
+        "pericolosita": "pericolosità (1-10)", "gialli_media": "gialli/partita", "rossi_media": "rossi/partita",
+        "punti_cartellino_media": "punti cartellino", "perc_over_3_5_gialli": "% over 3.5 gialli",
+        "gialli_casa_media": "gialli casa", "gialli_ospite_media": "gialli ospite", "falli_media": "falli/partita",
+        "rigori_per_partita": "rigori/partita", "gol_media": "gol/partita", "perc_vittorie_casa": "% vitt. casa",
+        "perc_over_2_5": "% over 2.5", "partite_con_statistiche": "partite con stat."})
+    st.dataframe(view, hide_index=True, use_container_width=True)
+    if rs.empty:
+        st.stop()
+    rid = st.selectbox("Dettaglio arbitro", rs["referee_id"].tolist(),
+                       format_func=dict(zip(rs["referee_id"], rs["arbitro"])).get)
+    st.dataframe(analysis.referee_matches(get_db(), int(rid)), hide_index=True, use_container_width=True)
+
+elif page == "News":
+    st.title("News")
+    teams = q("SELECT id, name FROM teams ORDER BY name")
+    tsel = st.selectbox("Squadra", [None] + teams["id"].tolist() if not teams.empty else [None],
+                        format_func=lambda x: "Tutte" if x is None else dict(zip(teams["id"], teams["name"])).get(x))
+    tabs = st.tabs(["Infortuni e squalifiche", "Trasferimenti", "Allenatori", "Notizie", "Emperor's Cup"])
+
+    def headlines(category):
+        nw = q("""SELECT n.title, n.url, n.source, n.published_at, t.name AS squadra FROM news n
+                  LEFT JOIN teams t ON t.id = n.team_id
+                  WHERE n.category = %s AND (%s::int IS NULL OR n.team_id = %s::int)
+                  ORDER BY n.published_at DESC NULLS LAST LIMIT 60""", (category, tsel, tsel))
+        if nw.empty:
+            st.caption("Nessuna notizia (si aggiornano ogni 3 ore).")
+            return
+        for r in nw.itertuples():
+            when = "" if pd.isna(r.published_at) else pd.Timestamp(r.published_at).tz_convert("Europe/Rome").strftime("%d/%m %H:%M")
+            tag = f" · {r.squadra}" if isinstance(r.squadra, str) else ""
+            st.markdown(f"- [{r.title}]({r.url})  \n  <small>{r.source or ''} · {when}{tag}</small>",
+                        unsafe_allow_html=True)
+    with tabs[0]:
+        st.subheader("Indisponibili per le prossime partite")
+        un = q("""SELECT vm.kickoff_jst AS partita_jst, vm.home_team || ' - ' || vm.away_team AS partita,
+                         t.name AS squadra, p.name AS giocatore, u.kind AS tipo, u.reason AS motivo
+                  FROM unavailable_players u JOIN v_matches vm ON vm.id = u.match_id
+                  JOIN teams t ON t.id = u.team_id JOIN players p ON p.id = u.player_id
+                  WHERE vm.kickoff_utc > now() - interval '3 hours' AND (%s::int IS NULL OR u.team_id = %s::int)
+                  ORDER BY vm.kickoff_utc, t.name""", (tsel, tsel))
+        if un.empty:
+            st.caption("Nessun indisponibile segnalato dalla fonte per le prossime partite.")
+        else:
+            st.dataframe(un, hide_index=True, use_container_width=True)
+        st.subheader("Notizie")
+        headlines("Infortuni e squalifiche")
+    with tabs[1]:
+        st.subheader("Trasferimenti registrati (ultimi 120 giorni)")
+        tr = q("""SELECT tr.transfer_date AS data, p.name AS giocatore, f.name AS da, t.name AS a, tr.kind AS tipo
+                  FROM transfers tr JOIN players p ON p.id=tr.player_id LEFT JOIN teams f ON f.id=tr.from_team_id
+                  LEFT JOIN teams t ON t.id=tr.to_team_id
+                  WHERE tr.transfer_date > current_date - 120
+                    AND (%s::int IS NULL OR tr.from_team_id = %s::int OR tr.to_team_id = %s::int)
+                  ORDER BY tr.transfer_date DESC LIMIT 200""", (tsel, tsel, tsel))
+        st.dataframe(tr, hide_index=True, use_container_width=True) if not tr.empty else st.caption("Nessun trasferimento recente.")
+        st.subheader("Notizie")
+        headlines("Trasferimenti")
+    with tabs[2]:
+        headlines("Allenatori")
+    with tabs[3]:
+        headlines("Notizie")
+    with tabs[4]:
+        headlines("Emperor's Cup")
+    st.caption("Titoli e link da Google News: per leggere l'articolo si apre il sito originale.")
+
+elif page == "Betmaker":
+    from jdb.betmaker import PROFILES, build_slip, pick_for_match
+    st.title("Betmaker")
+    st.caption("Scegli le partite: per ognuna propone una giocata in base al modello selezionato a sinistra. "
+               "Sono stime statistiche, non certezze. Gioca solo cifre che puoi permetterti di perdere.")
+    days = st.slider("Partite nei prossimi giorni", 1, 14, 7, key="bm_days")
+    up = q("""SELECT id, kickoff_jst, competition_code, home_team, away_team FROM v_matches
+              WHERE status IN ('scheduled','tbd') AND kickoff_utc BETWEEN now() AND now() + %s * interval '1 day'
+              ORDER BY kickoff_utc""", (days,))
+    if up.empty:
+        st.info("Nessuna partita in programma nel periodo scelto.")
+        st.stop()
+    labels = {int(r.id): f"{pd.Timestamp(r.kickoff_jst):%d/%m %H:%M} · {r.competition_code} · {r.home_team} - {r.away_team}"
+              for r in up.itertuples()}
+    chosen = st.multiselect("Partite", list(labels), format_func=labels.get)
+    c1, c2 = st.columns(2)
+    profile = c1.radio("Profilo", list(PROFILES), index=1, horizontal=True)
+    c2.caption({"Prudente": "Mercati più sicuri (doppia chance, under/over, corner...), probabilità alte.",
+                "Equilibrato": "Tutti i mercati principali, probabilità tra 55% e 80%.",
+                "Aggressivo": "Anche esiti meno probabili e partite con pochi dati, quote più alte."}[profile])
+    if st.button("Genera giocata", disabled=not chosen):
+        picks = []
+        with st.spinner("Calcolo le probabilità per ogni partita…"):
+            for mid in chosen:
+                res = cached_prediction(int(mid), model)
+                picks.append(pick_for_match({**res, "label": labels[mid], "match_id": mid}, profile))
+        rows = []
+        for p in picks:
+            c = p.get("scelta")
+            rows.append({"partita": p["partita"], "mercato": c["mercato"] if c else "—", "esito": c["esito"] if c else "—",
+                         "probabilità": pct(c["prob"]) if c else "—",
+                         "quota equa": f"{c['quota_equa']:.2f}" if c else "—",
+                         "quota media": f"{c['quota']:.2f}" if c and c["quota"] else "—",
+                         "valore atteso": pct(c["valore_atteso"]) if c and c["valore_atteso"] is not None else "—",
+                         "affidabilità": p["affidabilita"], "perché": p["motivo"]})
+        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+        slip = build_slip(picks)
+        if slip["selezioni"]:
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Selezioni", slip["selezioni"])
+            m2.metric("Probabilità multipla", pct(slip["probabilita_multipla"]))
+            m3.metric("Quota equa multipla", f"{slip['quota_equa_multipla']:.2f}")
+            if "quota_multipla" in slip:
+                st.write(f"Quota multipla (quote medie): **{slip['quota_multipla']:.2f}** · valore atteso "
+                         f"**{slip['valore_atteso_multipla']:+.1%}**")
+            st.caption("Quota equa = quota che rispecchia esattamente la probabilità del modello: conviene giocare "
+                       "solo se il bookmaker paga di più. Ogni selezione aggiunta abbassa la probabilità della "
+                       "multipla; le singole sono più controllabili.")
+        else:
+            st.warning("Nessuna giocata proposta con questo profilo: prova un altro profilo o altre partite.")
 
 elif page == "Backtest":
     st.title("Backtest dei modelli")

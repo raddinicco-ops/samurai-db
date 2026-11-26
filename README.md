@@ -92,6 +92,9 @@ Si apre su http://localhost:8501, raggiungibile solo dal tuo computer.
   - **Statistiche** di squadra e **statistiche dei giocatori**.
   - **Pre-partita**: forma nelle ultime 5, 10 e 20 partite, casa/trasferta, gol fatti/subiti, medie di tiri, tiri in porta, corner e cartellini, % vittorie/pareggi/sconfitte, gol nel 1° e nel 2° tempo, confronti diretti, andamento delle quote.
   - **Pronostico** con il modello scelto nella barra laterale.
+- **Betmaker**: scegli le partite e un profilo (prudente, equilibrato, aggressivo). Per ogni partita propone una giocata con probabilità, quota equa, valore atteso se ci sono quote, affidabilità e motivo; poi calcola la multipla.
+- **Arbitri**: tutti gli arbitri con gialli, rossi, falli e rigori a partita, più un indice di **pericolosità 1-10** (severità con i cartellini rispetto agli altri arbitri).
+- **News**: infortuni e squalifiche (indisponibili dall'API + titoli), trasferimenti, allenatori, notizie, Emperor's Cup. Titoli e link da Google News, aggiornati ogni 3 ore, filtrabili per squadra.
 - **Classifiche**: quella ufficiale e quella calcolata dai risultati.
 - **Squadre**: medie, statistiche aggregate dei giocatori, trasferimenti.
 - **Backtest**: valutazione dei modelli sulle stagioni passate.

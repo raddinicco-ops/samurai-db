@@ -105,3 +105,101 @@ def pre_match(df: pd.DataFrame, match: dict) -> dict:
     out["ultime_casa"] = recent(df, h, before, 10)
     out["ultime_ospite"] = recent(df, a, before, 10)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Arbitri
+# ---------------------------------------------------------------------------
+REFEREE_SQL = """
+WITH m AS (
+  SELECT vm.id, vm.referee_id, vm.referee_name, vm.competition_code, vm.kickoff_utc, vm.has_events,
+         vm.reg_home, vm.reg_away,
+         hs.yellow_cards + as_.yellow_cards AS gialli, hs.red_cards + as_.red_cards AS rossi,
+         hs.fouls + as_.fouls AS falli, hs.yellow_cards AS gialli_casa, as_.yellow_cards AS gialli_ospite
+  FROM v_matches vm
+  LEFT JOIN team_match_stats hs ON hs.match_id = vm.id AND hs.team_id = vm.home_team_id AND hs.period = 'FT'
+  LEFT JOIN team_match_stats as_ ON as_.match_id = vm.id AND as_.team_id = vm.away_team_id AND as_.period = 'FT'
+  WHERE vm.is_played AND NOT vm.awarded AND vm.referee_id IS NOT NULL
+    AND (%(comp)s::text IS NULL OR vm.competition_code = %(comp)s::text)
+    AND (%(since)s::timestamptz IS NULL OR vm.kickoff_utc >= %(since)s::timestamptz)
+    AND (%(before)s::timestamptz IS NULL OR vm.kickoff_utc < %(before)s::timestamptz)
+    AND (%(ref)s::int IS NULL OR vm.referee_id = %(ref)s::int)
+),
+pens AS (
+  SELECT e.match_id, count(*) AS rigori
+  FROM match_events e JOIN m ON m.id = e.match_id
+  WHERE e.kind = 'goal' AND e.detail IN ('Penalty', 'Missed Penalty')
+    AND COALESCE(e.comments, '') NOT ILIKE '%%shootout%%' AND COALESCE(e.minute, 0) <= 120
+  GROUP BY e.match_id
+)
+SELECT m.referee_id, m.referee_name AS arbitro, count(*) AS partite,
+       count(m.gialli) AS partite_con_statistiche,
+       round(avg(m.gialli)::numeric, 2) AS gialli_media,
+       round(avg(m.rossi)::numeric, 2) AS rossi_media,
+       round(avg(m.falli)::numeric, 2) AS falli_media,
+       round(avg(m.gialli_casa)::numeric, 2) AS gialli_casa_media,
+       round(avg(m.gialli_ospite)::numeric, 2) AS gialli_ospite_media,
+       round(100.0 * avg(CASE WHEN m.gialli IS NULL THEN NULL WHEN m.gialli > 3.5 THEN 1 ELSE 0 END), 1) AS perc_over_3_5_gialli,
+       count(*) FILTER (WHERE m.has_events) AS partite_con_eventi,
+       round(sum(COALESCE(p.rigori, 0)) FILTER (WHERE m.has_events)::numeric
+             / NULLIF(count(*) FILTER (WHERE m.has_events), 0), 2) AS rigori_per_partita,
+       round(avg(m.reg_home + m.reg_away)::numeric, 2) AS gol_media,
+       round(100.0 * avg(CASE WHEN m.reg_home > m.reg_away THEN 1 ELSE 0 END), 1) AS perc_vittorie_casa,
+       round(100.0 * avg(CASE WHEN m.reg_home = m.reg_away THEN 1 ELSE 0 END), 1) AS perc_pareggi,
+       round(100.0 * avg(CASE WHEN m.reg_home + m.reg_away > 2.5 THEN 1 ELSE 0 END), 1) AS perc_over_2_5,
+       max(m.kickoff_utc) AS ultima_partita
+FROM m LEFT JOIN pens p ON p.match_id = m.id
+GROUP BY m.referee_id, m.referee_name
+ORDER BY partite DESC
+"""
+
+
+def referee_stats(db, competition: str | None = None, since=None, before=None, referee_id: int | None = None):
+    """Statistiche per arbitro. Le medie escludono le partite senza statistiche (vedi le colonne 'partite_con_...')."""
+    rows = db.q(REFEREE_SQL, {"comp": competition, "since": since, "before": before,
+                              "ref": None if referee_id is None else int(referee_id)})
+    df = pd.DataFrame(rows)
+    for c in df.columns:
+        if c not in ("arbitro", "ultima_partita"):
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df
+
+
+def referee_matches(db, referee_id: int, limit: int = 30) -> pd.DataFrame:
+    return pd.DataFrame(db.q("""
+        SELECT vm.kickoff_jst AS data, vm.competition_code AS comp, vm.home_team AS casa, vm.away_team AS ospite,
+               vm.home_goals::text || '-' || vm.away_goals::text AS risultato,
+               hs.yellow_cards AS gialli_casa, as_.yellow_cards AS gialli_ospite,
+               hs.red_cards AS rossi_casa, as_.red_cards AS rossi_ospite, hs.fouls + as_.fouls AS falli
+        FROM v_matches vm
+        LEFT JOIN team_match_stats hs ON hs.match_id = vm.id AND hs.team_id = vm.home_team_id AND hs.period = 'FT'
+        LEFT JOIN team_match_stats as_ ON as_.match_id = vm.id AND as_.team_id = vm.away_team_id AND as_.period = 'FT'
+        WHERE vm.referee_id = %s AND vm.is_played ORDER BY vm.kickoff_utc DESC LIMIT %s""", (int(referee_id), limit)))
+
+
+def referee_danger(rs: pd.DataFrame, min_matches: int = 5, prior_weight: float = 10.0) -> pd.DataFrame:
+    """Indice di pericolosità 1-10 basato sui cartellini.
+
+    punti cartellino a partita = gialli + 2 x rossi. Per non premiare/punire chi ha poche partite,
+    la media viene avvicinata a quella generale (media ponderata con 10 partite 'fittizie' nella media).
+    Poi si confronta con gli altri arbitri: 10 = tra il 10% più severo, 1 = tra il 10% più permissivo.
+    Serve un minimo di partite con statistiche, altrimenti l'indice non viene calcolato."""
+    rs = rs.copy()
+    if rs.empty or "gialli_media" not in rs:
+        rs["pericolosita"] = pd.Series(dtype="object")
+        rs["punti_cartellino_media"] = pd.Series(dtype="float")
+        rs["media_generale_punti_cartellino"] = pd.Series(dtype="float")
+        return rs
+    rs["punti_cartellino_media"] = rs["gialli_media"] + 2 * rs["rossi_media"].fillna(0)
+    n = rs["partite_con_statistiche"].fillna(0)
+    ok = (n >= min_matches) & rs["punti_cartellino_media"].notna()
+    rs["pericolosita"] = pd.NA
+    rs["media_generale_punti_cartellino"] = pd.NA
+    if ok.sum() == 0:
+        return rs
+    league = (rs.loc[ok, "punti_cartellino_media"] * n[ok]).sum() / n[ok].sum()
+    adj = (n * rs["punti_cartellino_media"] + prior_weight * league) / (n + prior_weight)
+    pct = adj[ok].rank(pct=True, method="average")
+    rs.loc[ok, "pericolosita"] = np.clip(np.ceil(pct * 10), 1, 10).astype(int)
+    rs["media_generale_punti_cartellino"] = round(float(league), 2)
+    return rs

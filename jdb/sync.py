@@ -184,7 +184,7 @@ class Sync:
             WHERE (status IN ('live_1h','halftime','live_2h','live_et','break_et','penalties','interrupted')
                    AND kickoff_utc > now() - interval '1 day')
                OR (status IN ('scheduled','tbd','suspended')
-                   AND kickoff_utc BETWEEN now() - interval '200 minutes' AND now() + interval '5 minutes')
+                   AND kickoff_utc BETWEEN now() - interval '200 minutes' AND now() + interval '75 minutes')
                OR (status IN ('finished','finished_aet','finished_pen')
                    AND kickoff_utc > now() - interval '6 hours'
                    AND (details_fetched_at IS NULL OR details_fetched_at < kickoff_utc + interval '150 minutes'))
@@ -347,6 +347,23 @@ class Sync:
                 loaded.append(s["label"])
             job.details = {"loaded": loaded}
 
+    def news_job(self, session=None) -> None:
+        """Notizie (Google News RSS): al massimo ogni 3 ore, non usa richieste API-Football."""
+        if not self.s.news_enabled:
+            return
+        last = get_state(self.db, "news_at")
+        if last and now() - as_dt(last) < dt.timedelta(hours=2, minutes=50):
+            return
+        from .news import fetch_news
+        with Job(self.db, None, "news") as job:
+            try:
+                job.rows = fetch_news(self.db, session)
+            except Exception as e:      # le notizie non devono mai bloccare l'aggiornamento dei dati
+                job.status, job.message = "partial", str(e)[:500]
+                self.db.rollback()
+            set_state(self.db, "news_at", now().isoformat())
+            self.db.commit()
+
     def prune(self) -> None:
         self.db.exec("DELETE FROM raw_payloads WHERE fetched_at < now() - %s * interval '1 day'",
                      (self.s.raw_retention_days,))
@@ -371,4 +388,5 @@ class Sync:
         self.transfers_job(r)
         self.backfill_job(r)                        # poi lo storico
         self.details_job(r)                         # e i dettagli storici con quel che resta
+        self.news_job()
         self.prune()
