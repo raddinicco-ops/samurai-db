@@ -55,8 +55,8 @@ class Elem(_Ctx):
     def number_input(self, label, *a, value=None, **k):
         return value if value is not None else (k.get("min_value") or 0)
 
-    def text_input(self, *a, **k):
-        return ""
+    def text_input(self, *a, value="", **k):
+        return value if isinstance(value, str) else ""
 
     def button(self, *a, **k):
         return os.environ.get("STUB_BUTTON") == "1"

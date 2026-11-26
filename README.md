@@ -193,3 +193,41 @@ dashboard/      app Streamlit
 .github/        aggiornamenti automatici, backup, test
 tests/          test end-to-end su Postgres reale con un'API simulata
 ```
+
+---
+
+## Funzioni avanzate
+
+### Gestione cassa e CLV (Bet history)
+- **Impostazioni cassa**: cassa iniziale, frazione di Kelly (25% consigliato), puntata massima (% della cassa), stop-loss settimanale, puntata minima.
+- Il **Betmaker** mostra la **puntata Kelly** per ogni giocata, calcolata solo con quote reali. Se lo stop-loss settimanale è raggiunto non consiglia puntate fino a lunedì.
+- **CLV (Closing Line Value)**: per ogni giocata confronta la quota presa con quella di chiusura (media dei bookmaker prima del calcio d'inizio). Un CLV medio positivo nel tempo è il miglior segnale che stai giocando bene.
+
+### Modelli
+- **Ensemble**: media di Dixon-Coles, Elo e regressione logistica. Verifica nel Backtest se va meglio dei singoli.
+- **Metodo di Shin** per togliere il margine dalle quote, più preciso della semplice normalizzazione.
+- **Impatto degli assenti**: gli indisponibili ufficiali riducono i gol attesi della squadra in proporzione al loro peso offensivo nell'ultimo anno (massimo −30%). Se mancano portiere o difensori titolari, aumentano i gol attesi dell'avversario (massimo +15%).
+
+### Telegram (facoltativo)
+1. Su Telegram apri **@BotFather** → `/newbot` → scegli nome e username → copia il **token**.
+2. Scrivi `/start` al tuo nuovo bot.
+3. Nel file `.env` aggiungi `TELEGRAM_BOT_TOKEN=...`, poi nella finestra nera esegui `python -m jdb telegram-chatid`: ti mostra il tuo `chat_id`.
+4. Aggiungi `TELEGRAM_CHAT_ID=...` nel `.env` e prova con `python -m jdb telegram-test`.
+5. Su GitHub aggiungi gli stessi due valori come **Secrets** (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`).
+
+Riceverai le formazioni ufficiali circa un'ora prima, le giocate di valore (modello ensemble, solo con quote reali, valore atteso ≥ 5%) e l'esito delle tue schedine.
+
+Per pubblicare sul tuo canale: aggiungi il bot come amministratore del canale e metti `TELEGRAM_CHANNEL_ID=@nomecanale` nel `.env`. La pubblicazione avviene **solo** quando premi "Pubblica sul canale" nel Betmaker.
+
+### Grafiche
+Nel Betmaker, "Grafica per Instagram / Telegram" crea l'immagine della schedina (1080×1350) con il tuo logo. Puoi scaricarla o inviarla.
+
+### Formazioni sul campo
+Nella scheda Formazioni i titolari sono disegnati sul campo secondo il modulo.
+
+### Dashboard dal telefono (Tailscale, gratis)
+1. Installa **Tailscale** sul PC e sul telefono e accedi con lo stesso account.
+2. Nel `.env` aggiungi una password: `DASHBOARD_PASSWORD=...`.
+3. Avvia la dashboard con doppio clic su **`avvia_dashboard_telefono.bat`**: ti mostra l'indirizzo da aprire sul telefono.
+
+Tailscale crea una rete privata tra i tuoi dispositivi: nessun altro può raggiungere la dashboard. Per l'uso normale sul PC c'è **`avvia_dashboard.bat`**.

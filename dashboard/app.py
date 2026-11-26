@@ -2,6 +2,7 @@
 Gira solo sul tuo computer (127.0.0.1, vedi .streamlit/config.toml)."""
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -73,6 +74,19 @@ st.markdown("""
   .pending {background:#3A3F45; color:#E2E6EA;} .void {background:#3D3A22; color:#F3E7A6;}
 </style>""", unsafe_allow_html=True)
 
+# Password facoltativa (consigliata se apri la dashboard dal telefono): DASHBOARD_PASSWORD nel file .env
+_pw = os.environ.get("DASHBOARD_PASSWORD")
+if _pw and not st.session_state.get("auth_ok"):
+    if LOGO.exists():
+        st.image(str(LOGO), width=220)
+    typed = st.text_input("Password", type="password")
+    if typed and typed == _pw:
+        st.session_state["auth_ok"] = True
+        st.rerun()
+    elif typed:
+        st.error("Password errata")
+    st.stop()
+
 PAGES = {"Prossime partite": "calendar-event", "Betmaker": "magic", "Bet history": "wallet2", "Partite": "list-ul",
          "Classifiche": "trophy", "Squadre": "shield", "Arbitri": "person-badge", "News": "newspaper",
          "Backtest": "graph-up", "Stato sistema": "activity"}
@@ -125,6 +139,10 @@ def show_prediction(match_id: int):
         st.dataframe(od, hide_index=True, use_container_width=True)
     else:
         st.caption("Nessuna quota disponibile per questa partita.")
+    if res.get("assenti"):
+        a_ = res["assenti"]
+        st.markdown(f"**Indisponibili considerati** · gol attesi casa ×{a_['casa']:.2f}, ospite ×{a_['ospite']:.2f}")
+        st.dataframe(pd.DataFrame(a_["dettaglio"]), hide_index=True, use_container_width=True)
     with st.expander("Dati usati, campione e dati mancanti"):
         st.json({"campione": res["sample"], "dati_mancanti": res["missing"]})
     st.caption(DISCLAIMER)
@@ -156,6 +174,20 @@ def show_match(match_id: int):
                (match_id,))
         if lu.empty:
             st.info("Formazioni non disponibili (non vengono mai ricostruite o inventate).")
+        else:
+            from jdb.pitch import lineup_svg
+            teams_lu = {}
+            for r in lu.itertuples():
+                xi = get_db().q("""SELECT p.name, lp.shirt_number AS number, lp.grid, lp.is_captain
+                                   FROM lineup_players lp JOIN players p ON p.id = lp.player_id
+                                   WHERE lp.match_id=%s AND lp.team_id=%s AND lp.is_starter""", (match_id, r.team_id))
+                teams_lu[int(r.team_id)] = {"name": r.squadra, "formation": r.formation, "players": xi}
+            h, a = teams_lu.get(int(m["home_team_id"])), teams_lu.get(int(m["away_team_id"]))
+            svg = lineup_svg(h, a) if h and a else None
+            if svg:
+                import base64
+                st.markdown(f'<img src="data:image/svg+xml;base64,{base64.b64encode(svg.encode()).decode()}" '
+                            f'style="width:100%;border-radius:14px">', unsafe_allow_html=True)
         cols = st.columns(2)
         for i, r in enumerate(lu.itertuples()):
             with cols[i % 2]:
@@ -458,6 +490,38 @@ elif page == "Bet history":
             st.markdown("**Andamento del bilancio**")
             st.area_chart(closed.set_index("data")["bilancio"], color="#2EC4B6")
 
+    from jdb import bankroll as BR
+    bst = BR.status(get_db())
+    clv_map = BR.clv(get_db())
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Cassa attuale", f"{bst['cassa']:.2f} €", help="Cassa iniziale + profitto delle giocate chiuse")
+    c2.metric("Settimana", f"{bst['risultato_settimana']:+.2f} €",
+              delta="stop-loss raggiunto" if bst["stop_loss_raggiunto"] else None, delta_color="inverse")
+    if clv_map:
+        vals = [v["clv"] for v in clv_map.values()]
+        c3.metric("CLV medio", f"{sum(vals) / len(vals):+.1%}",
+                  help=f"Quota presa vs quota di chiusura su {len(vals)} selezioni; "
+                       f"battuta la chiusura nel {sum(v > 0 for v in vals) / len(vals):.0%} dei casi")
+    else:
+        c3.metric("CLV medio", "—", help="Serve la quota di chiusura delle partite giocate (raccolta in automatico)")
+    with st.expander("Impostazioni cassa"):
+        s_ = bst["impostazioni"]
+        cc = st.columns(5)
+        new = {"cassa_iniziale": cc[0].number_input("Cassa iniziale (€)", min_value=1.0, value=s_["cassa_iniziale"], step=10.0),
+               "frazione_kelly": cc[1].number_input("Frazione di Kelly", min_value=0.05, max_value=1.0,
+                                                    value=s_["frazione_kelly"], step=0.05),
+               "puntata_max_perc": cc[2].number_input("Puntata max (% cassa)", min_value=0.005, max_value=0.5,
+                                                      value=s_["puntata_max_perc"], step=0.005, format="%.3f"),
+               "stop_loss_settimanale_perc": cc[3].number_input("Stop-loss settimanale (% cassa)", min_value=0.01,
+                                                                max_value=1.0, value=s_["stop_loss_settimanale_perc"],
+                                                                step=0.01),
+               "puntata_min": cc[4].number_input("Puntata minima (€)", min_value=0.1, value=s_["puntata_min"], step=0.5)}
+        if st.button("Salva impostazioni"):
+            BR.save_settings(get_db(), new)
+            st.success("Salvate.")
+        st.caption("Kelly frazionato: si punta una parte della quota 'ottimale' perché le probabilità del modello "
+                   "sono stime. 25% è un valore prudente molto usato.")
+
     tab_list, tab_new, tab_stats = st.tabs(["Giocate", "Nuova giocata", "Analisi"])
     with tab_new:
         up = q("""SELECT id, kickoff_jst, competition_code, home_team, away_team FROM v_matches
@@ -512,7 +576,8 @@ elif page == "Bet history":
                 for x in ss:
                     q_tot *= float(x["odds"])
                 profit = None if r["status"] == "pending" else float(r["payout"] or 0) - float(r["stake"])
-                table.append({"id": int(r["id"]), "data": pd.Timestamp(r["placed_at"]).tz_convert("Europe/Rome").strftime("%d/%m/%Y"),
+                clvs = [clv_map[int(x["sel_id"])]["clv"] for x in ss if int(x["sel_id"]) in clv_map]
+                table.append({"id": int(r["id"]), "CLV": (f"{sum(clvs) / len(clvs):+.1%}" if clvs else "—"), "data": pd.Timestamp(r["placed_at"]).tz_convert("Europe/Rome").strftime("%d/%m/%Y"),
                               "esito": label.get(r["status"], r["status"]),
                               "giocata": " + ".join(f"{x['partita']}: {x['market']} {x['selection']}"
                                                     f"{'' if x['line'] is None else ' ' + str(float(x['line']))} @{float(x['odds']):.2f}"
@@ -596,6 +661,11 @@ elif page == "Betmaker":
     c2.caption({"Prudente": "Mercati più sicuri (doppia chance, under/over, corner...), probabilità alte.",
                 "Equilibrato": "Tutti i mercati principali, probabilità tra 55% e 80%.",
                 "Aggressivo": "Anche esiti meno probabili e partite con pochi dati, quote più alte."}[profile])
+    from jdb import bankroll as BR
+    bstat = BR.status(get_db())
+    if bstat["stop_loss_raggiunto"]:
+        st.error(f"Stop-loss settimanale raggiunto ({bstat['risultato_settimana']:+.2f} €): il Betmaker non "
+                 "consiglia puntate fino a lunedì. Puoi cambiare il limite nel Bet history.")
     if st.button("Genera giocata", disabled=not chosen):
         st.session_state["bm_picks"] = None
         picks = []
@@ -611,6 +681,8 @@ elif page == "Betmaker":
                          "quota equa": f"{c['quota_equa']:.2f}" if c else "—",
                          "quota media": f"{c['quota']:.2f}" if c and c["quota"] else "—",
                          "valore atteso": pct(c["valore_atteso"]) if c and c["valore_atteso"] is not None else "—",
+                         "puntata Kelly": (lambda k: f"{k[0]:.2f} €" if k[0] else "—")(
+                             BR.suggested_stake(c["prob"], c["quota"], bstat)) if c else "—",
                          "affidabilità": p["affidabilita"], "perché": p["motivo"]})
         st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
         st.session_state["bm_picks"] = picks
@@ -630,6 +702,33 @@ elif page == "Betmaker":
             st.warning("Nessuna giocata proposta con questo profilo: prova un altro profilo o altre partite.")
     saved = [p for p in (st.session_state.get("bm_picks") or []) if p.get("scelta")]
     if saved:
+        st.caption(f"Puntata Kelly = {bstat['impostazioni']['frazione_kelly']:.0%} di Kelly sulla cassa attuale "
+                   f"({bstat['cassa']:.2f} €), massimo {bstat['impostazioni']['puntata_max_perc']:.0%} a giocata; "
+                   "calcolata solo con quote reali.")
+        from jdb.graphics import slip_image
+        tot = 1.0
+        for p in saved:
+            tot *= p["scelta"]["quota"] or p["scelta"]["quota_equa"]
+        png = slip_image([{"partita": p["partita"].split(" · ")[-1], "mercato": p["scelta"]["mercato"],
+                           "esito": p["scelta"]["esito"], "quota": p["scelta"]["quota"] or p["scelta"]["quota_equa"],
+                           "orario": " · ".join(p["partita"].split(" · ")[:2]) + " JST"} for p in saved],
+                         total_odds=tot if len(saved) > 1 else None)
+        with st.expander("Grafica per Instagram / Telegram"):
+            st.image(png, width=360)
+            st.download_button("Scarica immagine", png, file_name="schedina_samurai_bets.png", mime="image/png")
+            from jdb.telegram import Telegram
+            tg = Telegram()
+            if tg.token:
+                cc1, cc2 = st.columns(2)
+                caption = st.text_input("Testo del post", value="🎯 Schedina Samurai Bets")
+                if tg.chat_id and cc1.button("Invia a me su Telegram"):
+                    tg.send_photo(png, caption)
+                    st.success("Inviata.")
+                if tg.channel_id and cc2.button("Pubblica sul canale"):
+                    tg.send_photo(png, caption, chat_id=tg.channel_id)
+                    st.success("Pubblicata sul canale.")
+            else:
+                st.caption("Per inviarla su Telegram imposta TELEGRAM_BOT_TOKEN nel file .env (vedi README).")
         from jdb import bets as B
         with st.expander("Salva nel Bet history"):
             st.caption("Inserisci la quota reale del tuo bookmaker per ogni selezione (di default la quota equa).")

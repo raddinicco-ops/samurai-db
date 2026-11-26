@@ -24,6 +24,7 @@ GRIDS = {
     "elo": [{"k": k} for k in (15.0, 20.0, 30.0)],
     "logistica": [{"C": c} for c in (0.1, 1.0, 10.0)],
     "forma": [{"n": n} for n in (5, 10, 20)],
+    "ensemble": [{}],
 }
 EPS = 1e-12
 
@@ -36,7 +37,7 @@ def _blocks(test: pd.DataFrame):
 
 def walk_forward(df: pd.DataFrame, model: str, params: dict, test: pd.DataFrame, feats=None) -> pd.DataFrame:
     rows = []
-    if model in ("elo", "logistica"):
+    if model in ("elo", "logistica", "ensemble"):
         feats = compute_features(df, **({"k": params.get("k", 20.0)} if model == "elo" else {}))
     for start, block in _blocks(test):
         m = fit_model(df, model, start, params, feats=feats)

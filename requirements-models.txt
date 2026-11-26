@@ -1,0 +1,5 @@
+# Modelli statistici (usati dal ciclo 'update' per le notifiche di valore e sul PC)
+pandas>=2.1
+numpy>=1.26
+scipy>=1.11
+scikit-learn>=1.3

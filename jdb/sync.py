@@ -200,6 +200,19 @@ class Sync:
             log.warning("bet history: %s", e)
             self.db.rollback()
 
+    def notify(self, value: bool = False) -> None:
+        """Notifiche Telegram (se configurate): formazioni, esiti delle giocate, giocate di valore."""
+        from .telegram import Telegram, notify_bets, notify_lineups, notify_value
+        tg = Telegram()
+        if not tg.enabled:
+            return
+        for fn in (notify_lineups, notify_bets) + ((notify_value,) if value else ()):
+            try:
+                fn(self.db, tg)
+            except Exception as e:   # Telegram non deve mai bloccare gli aggiornamenti
+                log.warning("telegram %s: %s", fn.__name__, e)
+                self.db.rollback()
+
     def live(self) -> None:
         ids = self.live_candidates()
         if not ids:
@@ -209,6 +222,7 @@ class Sync:
             job.rows = self.fetch_details(ids, reserve=0)
             job.details = {"matches": len(ids)}
         self.settle_bets()
+        self.notify()
 
     def live_reserve(self) -> int:
         """Richieste da tenere da parte per il live di oggi (giorno UTC = finestra JST intera)."""
@@ -400,4 +414,5 @@ class Sync:
         self.details_job(r)                         # e i dettagli storici con quel che resta
         self.news_job()
         self.settle_bets()
+        self.notify(value=True)
         self.prune()

@@ -11,6 +11,8 @@
   import-odds-csv FILE [--competition J1]
   alias-team "Nome nel CSV" TEAM_ID
   teams [filtro]          elenco squadre con ID
+  telegram-chatid         mostra il tuo chat_id (dopo aver scritto /start al bot)
+  telegram-test           invia un messaggio di prova
   unblock                 riprova le stagioni bloccate dal piano API (dopo un cambio di piano)
 """
 from __future__ import annotations
@@ -147,6 +149,26 @@ def main(argv=None) -> int:
         from .importers import add_team_alias
         add_team_alias(db, a.args[0], int(a.args[1]))
         print("alias aggiunto")
+    elif a.cmd == "telegram-chatid":
+        from .telegram import Telegram
+        ups = Telegram(chat_id="-").updates()
+        seen = {}
+        for u in ups:
+            msg = u.get("message") or u.get("channel_post") or u.get("my_chat_member") or {}
+            chat = msg.get("chat") or {}
+            if chat:
+                seen[chat["id"]] = chat.get("title") or chat.get("username") or chat.get("first_name")
+        if not seen:
+            print("Nessun messaggio: scrivi /start al tuo bot su Telegram e riprova.")
+        for cid, name in seen.items():
+            print(f"chat_id {cid}  ({name})")
+    elif a.cmd == "telegram-test":
+        from .telegram import Telegram
+        tg = Telegram()
+        if not tg.enabled:
+            raise SystemExit("Imposta TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID nel file .env")
+        tg.send("✅ Samurai Bets: le notifiche funzionano.")
+        print("Messaggio inviato.")
     elif a.cmd == "unblock":
         db.exec("DELETE FROM sync_state WHERE key = 'plan_blocked'")
         db.commit()

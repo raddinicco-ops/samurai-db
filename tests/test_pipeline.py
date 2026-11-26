@@ -382,3 +382,110 @@ def test_bets_settlement(loaded):
     assert B.normalize_pick("Over/Under 2.5", "Over") == ("Over/Under", "Over", 2.5)
     assert B.normalize_pick("Calci d'angolo (totale)", "Under 9.5") == ("Calci d'angolo (totale)", "Under", 9.5)
     assert B.normalize_pick("Gol primo tempo", "Over 0.5") == ("Gol primo tempo", "Over", 0.5)
+
+
+def test_bankroll_clv_shin():
+    from jdb.bankroll import kelly_fraction, suggested_stake
+    from jdb.models.odds_math import normalize, shin
+    assert abs(kelly_fraction(0.55, 2.0) - 0.10) < 1e-9 and kelly_fraction(0.4, 2.0) == 0
+    st = {"cassa": 200.0, "disponibile": 200.0, "stop_loss_raggiunto": False,
+          "impostazioni": {"frazione_kelly": 0.25, "puntata_max_perc": 0.05, "puntata_min": 1.0}}
+    stake, why = suggested_stake(0.55, 2.0, st)
+    assert stake == 5.0                                   # 10% x 25% x 200
+    assert suggested_stake(0.70, 2.0, st)[0] == 10.0      # limitata al 5% della cassa
+    assert suggested_stake(0.55, None, st)[0] == 0
+    assert suggested_stake(0.55, 2.0, {**st, "stop_loss_raggiunto": True})[0] == 0
+    odds = [1.50, 4.20, 6.50]
+    p_s, p_n = shin(odds), normalize(odds)
+    assert abs(sum(p_s) - 1) < 1e-9
+    assert p_s[0] > p_n[0] and p_s[2] < p_n[2]           # Shin toglie più margine dagli sfavoriti
+    assert shin([2.0, 2.0]) == [0.5, 0.5]
+
+
+def test_clv_and_bankroll_status(loaded):
+    db, *_ = loaded
+    from jdb import bets as B
+    from jdb.bankroll import clv, get_settings, save_settings, status
+    from jdb.db import source_id
+    m = db.one("SELECT id, kickoff_utc FROM matches WHERE status='finished' ORDER BY id DESC LIMIT 1")
+    src = source_id(db, "api_football")
+    for bk, price in (("A", 2.0), ("B", 2.2)):
+        db.exec("""INSERT INTO odds(match_id, bookmaker, market, selection, line, price, fetched_at, source_id)
+                   VALUES (%s,%s,'OU','Over',2.5,%s, %s::timestamptz - interval '10 minutes', %s)""",
+                (m["id"], bk, price, m["kickoff_utc"], src))
+    bid = B.add_bet(db, 2, [{"match_id": m["id"], "market": "Over/Under", "selection": "Over", "line": 2.5, "odds": 2.31}])
+    sid = db.val("SELECT id FROM bet_selections WHERE bet_id=%s", (bid,))
+    c = clv(db)[int(sid)]
+    assert abs(c["quota_chiusura"] - 2.1) < 1e-9 and abs(c["clv"] - (2.31 / 2.1 - 1)) < 1e-9
+    save_settings(db, {**get_settings(db), "cassa_iniziale": 500})
+    st = status(db)
+    assert st["impostazioni"]["cassa_iniziale"] == 500 and "cassa" in st
+
+
+def test_absences_and_ensemble(loaded):
+    db, *_ = loaded
+    from jdb.models.data import load_matches
+    from jdb.predict import absence_adjustment, predict_match
+    df = load_matches(db)
+    m = df[df["usable"] & (df["competition_code"] == "J1")].iloc[-1]
+    mid = int(m["match_id"])
+    base = predict_match(db, mid, "ensemble", df=df)
+    assert abs(sum(base["markets"]["1X2"].values()) - 1) < 1e-6 and "Calci d'angolo (totale)" in base["markets"]
+    # l'attaccante con più gol della squadra di casa è indisponibile
+    top = db.one("""SELECT s.player_id, s.team_id FROM player_match_stats s JOIN matches mm ON mm.id=s.match_id
+                    WHERE s.team_id=%s AND s.position='F' AND mm.kickoff_utc < %s
+                    GROUP BY 1,2 ORDER BY count(*) DESC LIMIT 1""",
+                 (int(m["home_team_id"]), m["kickoff_utc"].to_pydatetime()))
+    if top:
+        db.exec("UPDATE player_match_stats SET goals=1 WHERE player_id=%s", (top["player_id"],))
+        db.exec("INSERT INTO unavailable_players(match_id, team_id, player_id, kind, reason) VALUES (%s,%s,%s,"
+                "'Missing Fixture','Injury') ON CONFLICT DO NOTHING", (mid, top["team_id"], top["player_id"]))
+        adj = absence_adjustment(db, mid)
+        assert adj["casa"] < 1 and adj["ospite"] == 1
+        res = predict_match(db, mid, "dixon_coles", df=df)
+        ref = predict_match(db, mid, "poisson", df=df)
+        assert res["assenti"]["dettaglio"][0]["squadra"] == "casa"
+        db.exec("DELETE FROM unavailable_players WHERE match_id=%s", (mid,))
+        clean = predict_match(db, mid, "dixon_coles", df=df)
+        assert res["attesi"]["Gol casa"] < clean["attesi"]["Gol casa"]
+
+
+def test_pitch_and_slip_image():
+    from jdb.graphics import slip_image
+    from jdb.pitch import lineup_svg
+    grids = ['1:1', '2:4', '2:3', '2:2', '2:1', '3:3', '3:2', '3:1', '4:3', '4:2', '4:1']
+    team = {"name": "A", "formation": "4-3-3",
+            "players": [{"name": f"P {i}", "number": i + 1, "grid": g} for i, g in enumerate(grids)]}
+    svg = lineup_svg(team, {**team, "name": "B"})
+    assert svg.count("<circle") >= 22 and "4-3-3" in svg
+    assert lineup_svg({**team, "players": [{"name": "x", "grid": None}]}, {**team, "players": []}) is None
+    png = slip_image([{"partita": "A - B", "mercato": "1X2", "esito": "1", "quota": 2.1}], total_odds=2.1)
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and len(png) > 10000
+
+
+def test_telegram_notifications(loaded):
+    db, *_ = loaded
+    from jdb.telegram import Telegram, notify_bets, notify_lineups
+
+    class Resp:
+        def __init__(self, ok=True):
+            self.ok = ok
+
+        def json(self):
+            return {"ok": True, "result": {}}
+
+    class Sess:
+        sent = []
+
+        def post(self, url, data=None, files=None, timeout=None):
+            Sess.sent.append((url.rsplit("/", 1)[-1], data))
+            return Resp()
+    tg = Telegram("TOKEN", "123", session=Sess())
+    n1 = notify_bets(db, tg)
+    n2 = notify_bets(db, tg)                 # seconda volta: niente doppioni
+    assert n1 >= 1 and n2 == 0
+    assert all(d["chat_id"] == "123" for _, d in Sess.sent)
+    mid = db.val("SELECT id FROM matches WHERE has_lineups LIMIT 1")
+    db.exec("UPDATE matches SET status='scheduled', kickoff_utc=now() + interval '50 minutes' WHERE id=%s", (mid,))
+    assert notify_lineups(db, tg) == 1 and "Formazioni ufficiali" in Sess.sent[-1][1]["text"]
+    db.exec("UPDATE matches SET status='finished', kickoff_utc=kickoff_utc - interval '5 years' WHERE id=%s", (mid,))

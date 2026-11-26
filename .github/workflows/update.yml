@@ -18,8 +18,10 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: requirements-worker.txt
-      - run: pip install -r requirements-worker.txt
+          cache-dependency-path: |
+            requirements-worker.txt
+            requirements-models.txt
+      - run: pip install -r requirements-worker.txt -r requirements-models.txt
       - run: python -m jdb auto
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -27,4 +29,6 @@ jobs:
           DAILY_REQUEST_BUDGET: ${{ vars.DAILY_REQUEST_BUDGET || '92' }}
           LIVE_RESERVE: ${{ vars.LIVE_RESERVE || '25' }}
           API_MIN_INTERVAL_SEC: ${{ vars.API_MIN_INTERVAL_SEC || '6.5' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RUN_TIME_LIMIT_SEC: "900"
