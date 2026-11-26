@@ -24,4 +24,7 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
+          DAILY_REQUEST_BUDGET: ${{ vars.DAILY_REQUEST_BUDGET || '92' }}
+          LIVE_RESERVE: ${{ vars.LIVE_RESERVE || '25' }}
+          API_MIN_INTERVAL_SEC: ${{ vars.API_MIN_INTERVAL_SEC || '6.5' }}
           RUN_TIME_LIMIT_SEC: "300"

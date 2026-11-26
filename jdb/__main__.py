@@ -11,6 +11,7 @@
   import-odds-csv FILE [--competition J1]
   alias-team "Nome nel CSV" TEAM_ID
   teams [filtro]          elenco squadre con ID
+  unblock                 riprova le stagioni bloccate dal piano API (dopo un cambio di piano)
 """
 from __future__ import annotations
 
@@ -146,6 +147,10 @@ def main(argv=None) -> int:
         from .importers import add_team_alias
         add_team_alias(db, a.args[0], int(a.args[1]))
         print("alias aggiunto")
+    elif a.cmd == "unblock":
+        db.exec("DELETE FROM sync_state WHERE key = 'plan_blocked'")
+        db.commit()
+        print("Stagioni sbloccate: al prossimo aggiornamento verranno riprovate.")
     elif a.cmd == "teams":
         f = f"%{a.args[0]}%" if a.args else "%"
         for r in db.q("SELECT id, name FROM teams WHERE name ILIKE %s ORDER BY name", (f,)):
