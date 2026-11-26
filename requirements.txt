@@ -1,5 +1,7 @@
 # Tutto: aggiornamenti + modelli + dashboard (sul tuo PC)
 -r requirements-worker.txt
+# alternativa 100% Python se Windows blocca psycopg (Controllo intelligente delle app)
+pg8000>=1.31
 pandas>=2.1
 numpy>=1.26
 scipy>=1.11

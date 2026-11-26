@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -65,10 +66,93 @@ class DB:
         self.conn.close()
 
 
+_NAMED = re.compile(r"%\((\w+)\)s|%s|%%")
+
+
+def to_positional(sql: str, params: Any) -> tuple[str, tuple]:
+    """Converte %(nome)s in %s (stile 'format' di pg8000) mantenendo l'ordine dei parametri."""
+    if params is None:
+        return sql, ()
+    if isinstance(params, dict):
+        out: list = []
+
+        def sub(m):
+            if m.group(0) == "%%":
+                return "%%"
+            if m.group(1) is None:
+                raise ValueError("parametri misti %s e %(nome)s non supportati")
+            out.append(params[m.group(1)])
+            return "%s"
+        return _NAMED.sub(sub, sql), tuple(out)
+    return sql, tuple(params)
+
+
+class PureDB(DB):
+    """Alternativa 100% Python (pg8000) per quando psycopg non si può caricare,
+    ad esempio perché il 'Controllo intelligente delle app' di Windows blocca le sue DLL."""
+
+    def __init__(self, dsn: str):
+        import ssl
+        from urllib.parse import parse_qs, unquote, urlparse
+
+        import pg8000.dbapi
+
+        u = urlparse(dsn)
+        host = u.hostname or "localhost"
+        password = unquote(u.password or "")
+        query = parse_qs(u.query)
+        if host.endswith(".neon.tech"):
+            # Neon riconosce il database dall'endpoint: lo passiamo nella password (metodo documentato da Neon)
+            endpoint = host.split(".")[0]
+            if endpoint.endswith("-pooler"):
+                endpoint = endpoint[: -len("-pooler")]
+            password = f"endpoint={endpoint}${password}"
+        ssl_ctx = None
+        if query.get("sslmode", ["prefer"])[0] in ("require", "verify-ca", "verify-full") or host.endswith(".neon.tech"):
+            ssl_ctx = ssl.create_default_context()
+        self.conn = pg8000.dbapi.connect(user=unquote(u.username or ""), password=password, host=host,
+                                         port=u.port or 5432, database=(u.path or "/").lstrip("/") or None,
+                                         ssl_context=ssl_ctx, timeout=60, application_name="samurai-db")
+
+    def q(self, sql: str, params: Any = None) -> list[dict]:
+        sql, args = to_positional(sql, params)
+        cur = self.conn.cursor()
+        try:
+            cur.execute(sql, args)
+            if not cur.description:
+                return []
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+        finally:
+            cur.close()
+
+    def exec(self, sql: str, params: Any = None) -> None:
+        self.q(sql, params)
+
+    def exec_many(self, sql: str, rows: Sequence[Any]) -> None:
+        for r in rows:
+            self.q(sql, r)
+
+    def run_script(self, sql: str) -> None:
+        for stmt in filter(None, (x.strip() for x in sql.split(";\n"))):
+            self.q(stmt.replace("%", "%%"))
+
+    def json(self, obj: Any):
+        return None if obj is None else json.dumps(obj, default=str)
+
+
 def connect(dsn: str | None = None) -> DB:
     dsn = dsn or os.environ.get("DATABASE_URL")
     if not dsn:
         raise SystemExit("DATABASE_URL non impostata (vedi .env.example)")
+    try:
+        import psycopg  # noqa: F401
+    except ImportError as e:
+        try:
+            import pg8000  # noqa: F401
+        except ImportError:
+            raise SystemExit(f"Impossibile caricare psycopg ({e}). Installa l'alternativa: pip install pg8000")
+        return PureDB(dsn)
     return DB(dsn)
 
 
