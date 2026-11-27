@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from .models.data import played_before
-from .models.markets import count_markets, from_1x2, from_matrix
+from .models.markets import count_markets, extended, from_1x2, from_matrix
 from .models.poisson import FormModel, ScoreModel
 from .models.ratings import EloModel, LogisticModel, compute_features
 
@@ -111,6 +111,19 @@ def _apply_absences(r: dict, adj: dict | None, dixon_coles: bool, rho: float, sh
             "ht_matrix": poisson_matrix(lh * share, la * share)}
 
 
+def _add_extended(out: dict, r: dict, share: float, corner_share: float | None) -> None:
+    """Mercati estesi (tempi, squadre, multigol, handicap, corner per tempo...) dalla stessa stima dei gol."""
+    from .models.poisson import poisson_matrix
+    lh, la = r["lambda_home"], r["lambda_away"]
+    h1 = poisson_matrix(lh * share, la * share)
+    h2 = poisson_matrix(lh * (1 - share), la * (1 - share))
+    mk, notes = extended(r["matrix"], h1, h2, lh, la, r.get("aux"), corner_share)
+    for k, v in mk.items():
+        out["markets"].setdefault(k, v)
+    out["missing"] += notes
+    out["half_share"] = share
+
+
 def predict_row(model, df: pd.DataFrame, row: dict, as_of, absences: dict | None = None) -> dict:
     """Pronostico per una partita (riga di load_matches) con un modello già stimato.
     absences: correzione dei gol attesi per gli indisponibili (vedi absence_adjustment)."""
@@ -122,9 +135,10 @@ def predict_row(model, df: pd.DataFrame, row: dict, as_of, absences: dict | None
             out["missing"].append("dati insufficienti per stimare il modello")
         else:
             r = _apply_absences(r, absences, True, model.dc.rho, model.dc.first_half_share)
-            out["markets"] = from_matrix(r["matrix"], r.get("ht_matrix"))
+            out["markets"] = from_matrix(r["matrix"])
             out["matrix"] = r["matrix"]
             out["missing"] += r["missing"]
+            _add_extended(out, r, model.dc.first_half_share, model.dc.corner_share)
             cm, miss, exp = count_markets(r.get("aux") or {})
             out["markets"].update(cm)
             out["missing"] += miss
@@ -153,9 +167,10 @@ def predict_row(model, df: pd.DataFrame, row: dict, as_of, absences: dict | None
         if r is None:
             out["missing"].append("dati insufficienti per stimare il modello")
         else:
-            out["markets"] = from_matrix(r["matrix"], r.get("ht_matrix"))
+            out["markets"] = from_matrix(r["matrix"])
             out["lambdas"] = (r["lambda_home"], r["lambda_away"])
             out["missing"] += r["missing"]
+            _add_extended(out, r, model.first_half_share, getattr(model, "corner_share", None))
             cm, miss, exp = count_markets(r.get("aux") or {})
             out["markets"].update(cm)
             out["attesi"] = {"Gol casa": round(r["lambda_home"], 2), "Gol ospite": round(r["lambda_away"], 2), **exp}
@@ -272,20 +287,10 @@ def save_prediction(db, res: dict) -> None:
 # Quote
 # ---------------------------------------------------------------------------
 def _odds_key(market: str, selection: str, line) -> tuple[str, str] | None:
+    from .bets import odds_to_bet, prediction_key
     line = None if line is None or (isinstance(line, float) and np.isnan(line)) else float(line)
-    if market == "1X2":
-        return "1X2", {"H": "1", "D": "X", "A": "2"}[selection]
-    if market == "DC":
-        return "Doppia chance", selection
-    if market == "BTTS":
-        return "Gol/NoGol", {"Yes": "Gol", "No": "NoGol"}[selection]
-    if market == "OU" and line is not None:
-        return f"Over/Under {line}", selection
-    if market == "OU_1H" and selection == "Over" and line is not None:
-        return "Gol primo tempo", f"Over {line}"
-    if market == "CORNERS_OU" and line is not None:
-        return "Calci d'angolo (totale)", f"{selection} {line}"
-    return None
+    b = odds_to_bet(market, selection, line)
+    return None if b is None else prediction_key(*b)
 
 
 def load_odds(db, match_id: int, before=None) -> pd.DataFrame:

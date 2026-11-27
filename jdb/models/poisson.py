@@ -144,6 +144,17 @@ def fit_rho(fit: CountFit, train: pd.DataFrame, as_of, xi: float, window_days: i
 # ---------------------------------------------------------------------------
 # Modelli pronti all'uso: ognuno espone fit(df, as_of) e predict(home, away)
 # ---------------------------------------------------------------------------
+def corner_share(train: pd.DataFrame, min_matches: int = 30) -> float | None:
+    """Quota dei corner battuti nel 1° tempo, se ci sono abbastanza partite con statistiche per tempo."""
+    if "h_corners_1h" not in train:
+        return None
+    d = train[train["h_corners_1h"].notna() & train["a_corners_1h"].notna() & train["h_corners"].notna()].tail(3000)
+    tot = (d["h_corners"] + d["a_corners"]).sum()
+    if len(d) < min_matches or tot <= 0:
+        return None
+    return float(min(0.6, max(0.3, (d["h_corners_1h"] + d["a_corners_1h"]).sum() / tot)))
+
+
 @dataclass
 class ScoreModel:
     name: str = "poisson"
@@ -154,6 +165,7 @@ class ScoreModel:
     fit_: CountFit | None = None
     rho: float = 0.0
     first_half_share: float = 0.44
+    corner_share: float | None = None
     aux: dict = field(default_factory=dict)
     sample: dict = field(default_factory=dict)
 
@@ -166,6 +178,7 @@ class ScoreModel:
         tot = (ht["reg_home"] + ht["reg_away"]).sum()
         if tot > 50:
             self.first_half_share = float((ht["ht_home"] + ht["ht_away"]).sum() / tot)
+        self.corner_share = corner_share(train)
         # modelli ausiliari per corner, tiri in porta, cartellini (solo se ci sono dati)
         for key, (ch, ca) in {"corners": ("h_corners", "a_corners"), "sot": ("h_sot", "a_sot"),
                               "cards": ("h_cards", "a_cards")}.items():

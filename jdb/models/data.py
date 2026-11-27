@@ -16,17 +16,21 @@ SELECT vm.id AS match_id, vm.competition_code, vm.competition_kind, vm.season_id
        hs.red_cards AS h_red, as_.red_cards AS a_red,
        hs.possession_pct AS h_poss, as_.possession_pct AS a_poss,
        hs.fouls AS h_fouls, as_.fouls AS a_fouls,
-       hs.xg AS h_xg, as_.xg AS a_xg
+       hs.xg AS h_xg, as_.xg AS a_xg,
+       h1.corners AS h_corners_1h, a1.corners AS a_corners_1h
 FROM v_matches vm
 LEFT JOIN team_match_stats hs ON hs.match_id = vm.id AND hs.team_id = vm.home_team_id AND hs.period = 'FT'
 LEFT JOIN team_match_stats as_ ON as_.match_id = vm.id AND as_.team_id = vm.away_team_id AND as_.period = 'FT'
+LEFT JOIN team_match_stats h1 ON h1.match_id = vm.id AND h1.team_id = vm.home_team_id AND h1.period = '1H'
+LEFT JOIN team_match_stats a1 ON a1.match_id = vm.id AND a1.team_id = vm.away_team_id AND a1.period = '1H'
 WHERE vm.kickoff_utc IS NOT NULL
 ORDER BY vm.kickoff_utc, vm.id
 """
 
 NUMERIC = ["reg_home", "reg_away", "ht_home", "ht_away", "home_goals", "away_goals",
            "h_shots", "a_shots", "h_sot", "a_sot", "h_corners", "a_corners", "h_yellow", "a_yellow",
-           "h_red", "a_red", "h_poss", "a_poss", "h_fouls", "a_fouls", "h_xg", "a_xg"]
+           "h_red", "a_red", "h_poss", "a_poss", "h_fouls", "a_fouls", "h_xg", "a_xg",
+           "h_corners_1h", "a_corners_1h"]
 
 
 def load_matches(db) -> pd.DataFrame:

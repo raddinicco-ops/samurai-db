@@ -382,6 +382,68 @@ def _num(v):
         return None
 
 
+def upsert_team_stats(db, src: int, match_id: int, tid: int, stats: list, period: str, null_as_zero: bool) -> bool:
+    """Salva un blocco di statistiche di squadra (FT, 1H o 2H). False se il blocco è vuoto."""
+    vals: dict[str, Any] = {c: None for c in STAT_COLS}
+    extra = {}
+    for st in stats or []:
+        key = (st.get("type") or "").strip().lower()
+        col = STAT_MAP.get(key)
+        if col:
+            vals[col] = _num(st.get("value"))
+        else:
+            extra[st.get("type")] = st.get("value")
+    if sum(v is not None for v in vals.values()) == 0:
+        return False
+    if null_as_zero and vals.get("shots_total") is not None:
+        # convenzione della fonte: conteggio assente = 0 quando il blocco statistico esiste
+        for c in COUNT_COLS:
+            if vals[c] is None:
+                vals[c] = 0
+        extra["_null_as_zero"] = True
+    cols = ", ".join(STAT_COLS)
+    ph = ", ".join(["%s"] * len(STAT_COLS))
+    upd = ", ".join(f"{c}=EXCLUDED.{c}" for c in STAT_COLS)
+    db.exec(f"""INSERT INTO team_match_stats(match_id, team_id, period, {cols}, extra, source_id)
+                VALUES (%s,%s,%s,{ph},%s,%s)
+                ON CONFLICT (match_id, team_id, period) DO UPDATE SET {upd}, extra=EXCLUDED.extra""",
+            (match_id, tid, period, *[vals[c] for c in STAT_COLS], db.json(extra or None), src))
+    return True
+
+
+def _half_of(key: str) -> str | None:
+    k = key.lower()
+    if "1h" in k or "first" in k or k.endswith("_1") or "1st" in k:
+        return "1H"
+    if "2h" in k or "second" in k or k.endswith("_2") or "2nd" in k:
+        return "2H"
+    return None
+
+
+def ingest_half_stats(db, src: int, match_id: int, payload: dict, null_as_zero: bool = True) -> int:
+    """Statistiche per tempo (fixtures/statistics con half=true). Accetta le varianti di formato note:
+    chiavi separate per tempo (es. 'statistics_1h') oppure un dizionario {'1h': [...], '2h': [...]}."""
+    n = 0
+    for block in payload.get("response") or []:
+        ext = (block.get("team") or {}).get("id")
+        tid = find_external(db, "team", src, ext) if ext is not None else None
+        if tid is None:
+            continue
+        parts = []
+        for k, v in block.items():
+            if k in ("team",):
+                continue
+            if isinstance(v, dict):
+                parts += [(kk, vv) for kk, vv in v.items() if isinstance(vv, list)]
+            elif isinstance(v, list) and k != "statistics":
+                parts.append((k, v))
+        for k, v in parts:
+            period = _half_of(k)
+            if period and upsert_team_stats(db, src, match_id, tid, v, period, null_as_zero):
+                n += 1
+    return n
+
+
 def ingest_details(db, src: int, match_id: int, item: dict, team_map: dict, null_as_zero: bool = True) -> None:
     def team(ext):
         return team_map.get(ext) if ext in team_map else upsert_team(db, src, {"id": ext})
@@ -433,32 +495,8 @@ def ingest_details(db, src: int, match_id: int, item: dict, team_map: dict, null
         any_stats = False
         for block in sts:
             tid = team((block.get("team") or {}).get("id"))
-            vals: dict[str, Any] = {c: None for c in STAT_COLS}
-            extra = {}
-            for s in block.get("statistics") or []:
-                key = (s.get("type") or "").strip().lower()
-                col = STAT_MAP.get(key)
-                if col:
-                    vals[col] = _num(s.get("value"))
-                else:
-                    extra[s.get("type")] = s.get("value")
-            present = sum(v is not None for v in vals.values())
-            if present == 0:
-                continue
-            any_stats = True
-            if null_as_zero and vals.get("shots_total") is not None:
-                # convenzione della fonte: conteggio assente = 0 quando il blocco statistico esiste
-                for c in COUNT_COLS:
-                    if vals[c] is None:
-                        vals[c] = 0
-                extra["_null_as_zero"] = True
-            cols = ", ".join(STAT_COLS)
-            ph = ", ".join(["%s"] * len(STAT_COLS))
-            upd = ", ".join(f"{c}=EXCLUDED.{c}" for c in STAT_COLS)
-            db.exec(f"""INSERT INTO team_match_stats(match_id, team_id, period, {cols}, extra, source_id)
-                        VALUES (%s,%s,'FT',{ph},%s,%s)
-                        ON CONFLICT (match_id, team_id, period) DO UPDATE SET {upd}, extra=EXCLUDED.extra""",
-                    (match_id, tid, *[vals[c] for c in STAT_COLS], db.json(extra or None), src))
+            if upsert_team_stats(db, src, match_id, tid, block.get("statistics") or [], "FT", null_as_zero):
+                any_stats = True
         flags["has_team_stats"] = any_stats
 
     # --- statistiche individuali ---
@@ -535,14 +573,41 @@ def ingest_standings(db, src: int, season_id: int, payload: dict, snapshot: dt.d
     return n
 
 
+_HDA = {"home": "H", "draw": "D", "away": "A"}
+_YN = {"yes": "Yes", "no": "No"}
+_TEAM = {"home": "Casa", "away": "Ospite", "draw": "Nessun gol", "no goal": "Nessun gol", "none": "Nessun gol"}
 ODDS_MARKETS = {
-    "match winner": ("1X2", {"home": "H", "draw": "D", "away": "A"}),
+    "match winner": ("1X2", _HDA),
     "goals over/under": ("OU", None),
-    "both teams score": ("BTTS", {"yes": "Yes", "no": "No"}),
+    "both teams score": ("BTTS", _YN),
     "double chance": ("DC", {"home/draw": "1X", "home/away": "12", "draw/away": "X2"}),
     "corners over under": ("CORNERS_OU", None),
     "goals over/under first half": ("OU_1H", None),
+    "goals over/under - second half": ("OU_2H", None),
+    "total - home": ("OU_HOME", None),
+    "total - away": ("OU_AWAY", None),
+    "first half winner": ("1X2_1H", _HDA),
+    "second half winner": ("1X2_2H", _HDA),
+    "both teams score - first half": ("BTTS_1H", _YN),
+    "both teams to score - second half": ("BTTS_2H", _YN),
+    "home corners over/under": ("CORNERS_HOME", None),
+    "away corners over/under": ("CORNERS_AWAY", None),
+    "total corners (1st half)": ("CORNERS_1H", None),
+    "corners 1x2": ("CORNERS_1X2", _HDA),
+    "ht/ft double": ("HTFT", "htft"),
+    "team to score first": ("FIRST_TEAM", _TEAM),
+    "team to score last": ("LAST_TEAM", _TEAM),
+    "highest scoring half": ("HSH", {"1st half": "1° tempo", "2nd half": "2° tempo", "draw": "Uguale",
+                                     "first half": "1° tempo", "second half": "2° tempo", "equal": "Uguale"}),
 }
+
+
+def _htft(raw: str) -> str | None:
+    parts = [x.strip().lower() for x in raw.split("/")]
+    conv = {"home": "1", "draw": "X", "away": "2"}
+    if len(parts) != 2 or any(x not in conv for x in parts):
+        return None
+    return f"{conv[parts[0]]}/{conv[parts[1]]}"
 
 
 def ingest_odds(db, src: int, payload: dict) -> int:
@@ -569,6 +634,10 @@ def ingest_odds(db, src: int, payload: dict) -> int:
                         if not mm:
                             continue
                         sel, line = mm.group(1), float(mm.group(2))
+                    elif sel_map == "htft":
+                        sel = _htft(raw)
+                        if not sel:
+                            continue
                     else:
                         sel = sel_map.get(raw.lower())
                         if not sel:

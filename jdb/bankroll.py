@@ -66,10 +66,6 @@ def suggested_stake(p: float, odds: float | None, st: dict) -> tuple[float, str]
 # ---------------------------------------------------------------------------
 # CLV: quota presa vs quota di chiusura
 # ---------------------------------------------------------------------------
-_MAP = {"1X2": ("1X2", {"1": "H", "X": "D", "2": "A"}), "Doppia chance": ("DC", None),
-        "Over/Under": ("OU", None), "Gol/NoGol": ("BTTS", {"Gol": "Yes", "NoGol": "No"}),
-        "Gol primo tempo": ("OU_1H", None), "Calci d'angolo (totale)": ("CORNERS_OU", None)}
-
 CLV_SQL = """
 WITH sel AS (
   SELECT s.id, s.bet_id, s.match_id, s.odds, s.market, s.selection, s.line, m.kickoff_utc
@@ -93,14 +89,12 @@ def clv(db) -> dict[int, dict]:
     Positivo = hai preso una quota migliore di quella finale del mercato (segno di buone scelte)."""
     out: dict[int, list[float]] = {}
     meta = {}
+    from .bets import canonical, odds_to_bet
     for r in db.q(CLV_SQL):
-        mp = _MAP.get(r["market"])
-        if not mp or mp[0] != r["o_market"]:
+        o = odds_to_bet(r["o_market"], r["o_sel"], r["o_line"])
+        if not o or o[0] != canonical(r["market"]) or o[1] != r["selection"]:
             continue
-        sel = mp[1].get(r["selection"], r["selection"]) if mp[1] else r["selection"]
-        if sel != r["o_sel"]:
-            continue
-        if (r["line"] is None) != (r["o_line"] is None) or (r["line"] is not None and float(r["line"]) != float(r["o_line"])):
+        if (r["line"] is None) != (o[2] is None) or (r["line"] is not None and float(r["line"]) != o[2]):
             continue
         out.setdefault(int(r["id"]), []).append(float(r["price"]))
         meta[int(r["id"])] = (int(r["bet_id"]), float(r["odds"]))

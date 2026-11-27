@@ -10,9 +10,15 @@ from __future__ import annotations
 
 from math import prod
 
-SAFE_MARKETS = {"Doppia chance", "Over/Under 1.5", "Over/Under 2.5", "Over/Under 3.5", "Gol/NoGol",
-                "Gol primo tempo", "Calci d'angolo (totale)", "Cartellini (totale)", "Tiri in porta (totale)"}
-ALL_MARKETS = SAFE_MARKETS | {"1X2", "1X2 primo tempo"}
+from .bets import MARKET_GROUPS, MARKETS, PLAYER_MARKETS, normalize_pick
+
+# mercati base (come nel bet history); le linee sono comprese
+SAFE_MARKETS = {"Doppia chance", "Over/Under", "Gol/NoGol", "Multigol", "Over/Under casa", "Over/Under ospite",
+                "Casa segna", "Ospite segna", "Over/Under 1° tempo", "Over/Under 2° tempo", "Gol in entrambi i tempi",
+                "Calci d'angolo (totale)", "Corner casa", "Corner ospite", "Corner 1° tempo", "Corner 2° tempo",
+                "Cartellini (totale)", "Tiri in porta (totale)"}
+ALL_MARKETS = set(MARKETS) - PLAYER_MARKETS - {"Risultato esatto", "Altro (esito manuale)"}
+GROUPS = {g: set(ms) & ALL_MARKETS for g, ms in MARKET_GROUPS.items() if set(ms) & ALL_MARKETS}
 
 PROFILES = {
     "Prudente": {"min_prob": 0.65, "max_prob": 0.92, "min_ev": 0.02, "markets": SAFE_MARKETS, "allow_low": False},
@@ -24,9 +30,9 @@ PROFILES = {
 def candidates(markets: dict, allowed: set[str]) -> list[dict]:
     out = []
     for market, sels in markets.items():
-        if market not in allowed:
-            continue
         for sel, p in sels.items():
+            if normalize_pick(market, sel)[0] not in allowed:
+                continue
             if isinstance(p, (int, float)) and 0 < p < 1:
                 out.append({"mercato": market, "esito": sel, "prob": float(p)})
     return out
@@ -34,7 +40,7 @@ def candidates(markets: dict, allowed: set[str]) -> list[dict]:
 
 def pick_for_match(pred: dict, profile: str = "Equilibrato", allowed_markets: set[str] | None = None) -> dict:
     cfg = PROFILES[profile]
-    allowed = (allowed_markets or cfg["markets"]) & ALL_MARKETS
+    allowed = (cfg["markets"] & allowed_markets if allowed_markets else cfg["markets"]) & ALL_MARKETS
     base = {"partita": pred.get("label"), "affidabilita": pred.get("reliability"), "match_id": pred.get("match_id")}
     if pred.get("reliability") == "bassa" and not cfg["allow_low"]:
         return {**base, "scelta": None, "motivo": "affidabilità bassa: dati insufficienti per consigliare"}

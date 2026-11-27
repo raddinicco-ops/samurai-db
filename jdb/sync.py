@@ -388,6 +388,70 @@ class Sync:
             set_state(self.db, "news_at", now().isoformat())
             self.db.commit()
 
+    def half_stats_job(self, reserve: int, max_requests: int = 30) -> None:
+        """Statistiche per tempo (corner del 1° e 2° tempo) delle partite finite negli ultimi 10 giorni.
+        1 richiesta per partita. Se la fonte non le fornisce per 10 partite di fila si smette di chiederle."""
+        if not self.s.half_stats_enabled or get_state(self.db, "half_stats_unsupported"):
+            return
+        rows = self.db.q("""
+            SELECT m.id, e.external_id FROM matches m
+            JOIN external_ids e ON e.entity_type='match' AND e.entity_id=m.id AND e.source_id=%s
+            WHERE m.status IN ('finished','finished_aet','finished_pen') AND m.has_team_stats
+              AND m.kickoff_utc > now() - interval '10 days'
+              AND NOT EXISTS (SELECT 1 FROM team_match_stats t WHERE t.match_id=m.id AND t.period='1H')
+            ORDER BY m.kickoff_utc DESC LIMIT %s""", (self.src, max_requests))
+        tried = set(get_state(self.db, "half_stats_tried") or [])
+        rows = [r for r in rows if str(r["id"]) not in tried]
+        if not rows:
+            return
+        with Job(self.db, self.api, "half_stats") as job:
+            misses = int(get_state(self.db, "half_stats_misses") or 0)
+            for r in rows:
+                data = self.api.get("fixtures/statistics", {"fixture": r["external_id"], "half": "true"},
+                                    reserve=reserve)
+                n = ingest.ingest_half_stats(self.db, self.src, int(r["id"]), data, self.s.stats_null_as_zero)
+                job.rows += n
+                tried.add(str(r["id"]))
+                misses = 0 if n else misses + 1
+                if misses >= 10:
+                    set_state(self.db, "half_stats_unsupported", True)
+                    job.message = "la fonte non fornisce statistiche per tempo: richieste sospese"
+                    break
+                self.db.commit()
+            set_state(self.db, "half_stats_misses", misses)
+            set_state(self.db, "half_stats_tried", sorted(tried, key=int)[-500:])
+            self.db.commit()
+
+    def tipsters_job(self, session=None) -> None:
+        """Pronostici di J-pred e del nostro modello: al massimo ogni 6 ore. Nessuna richiesta API-Football."""
+        if not self.s.tipsters_enabled:
+            return
+        from . import tipsters as T
+        last = get_state(self.db, "tipsters_at")
+        if not (last and now() - as_dt(last) < dt.timedelta(hours=5, minutes=50)):
+            with Job(self.db, None, "tipsters") as job:
+                msgs = []
+                try:
+                    st = T.fetch_jpred(self.db, session)
+                    job.rows += st.get("salvati", 0)
+                    if st.get("non_collegati"):
+                        msgs.append("J-pred non collegati: " + ", ".join(st["non_collegati"][:8]))
+                except Exception as e:      # un sito esterno non deve mai bloccare l'aggiornamento
+                    self.db.rollback()
+                    msgs.append(f"J-pred: {e}"[:300])
+                try:
+                    job.rows += T.save_model_picks(self.db)
+                except ImportError:
+                    msgs.append("modello non installato in questo ambiente")
+                except Exception as e:
+                    self.db.rollback()
+                    msgs.append(f"modello: {e}"[:300])
+                if msgs:
+                    job.status, job.message = "partial", " | ".join(msgs)[:500]
+                set_state(self.db, "tipsters_at", now().isoformat())
+                self.db.commit()
+        T.settle_picks(self.db)
+
     def prune(self) -> None:
         self.db.exec("DELETE FROM raw_payloads WHERE fetched_at < now() - %s * interval '1 day'",
                      (self.s.raw_retention_days,))
@@ -412,7 +476,9 @@ class Sync:
         self.transfers_job(r)
         self.backfill_job(r)                        # poi lo storico
         self.details_job(r)                         # e i dettagli storici con quel che resta
+        self.half_stats_job(r)
         self.news_job()
+        self.tipsters_job()
         self.settle_bets()
         self.notify(value=True)
         self.prune()

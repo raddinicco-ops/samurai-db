@@ -87,7 +87,8 @@ if _pw and not st.session_state.get("auth_ok"):
         st.error("Password errata")
     st.stop()
 
-PAGES = {"Prossime partite": "calendar-event", "Betmaker": "magic", "Bet history": "wallet2", "Partite": "list-ul",
+PAGES = {"Prossime partite": "calendar-event", "Betmaker": "magic", "Bet history": "wallet2", "Tipster": "people",
+         "Partite": "list-ul",
          "Classifiche": "trophy", "Squadre": "shield", "Arbitri": "person-badge", "News": "newspaper",
          "Backtest": "graph-up", "Stato sistema": "activity"}
 with st.sidebar:
@@ -149,13 +150,26 @@ def show_prediction(match_id: int):
         st.write("**Valori attesi:** " + " · ".join(f"{k}: {v}" for k, v in res["attesi"].items()))
     if not res["markets"]:
         st.warning("Nessun pronostico: dati insufficienti.")
-    cols = st.columns(3)
-    for i, (market, sel) in enumerate(res["markets"].items()):
-        with cols[i % 3]:
-            st.markdown(f"**{market}**")
-            st.dataframe(pd.DataFrame({"esito": list(sel), "probabilità": [pct(v) for v in sel.values()],
-                                       "quota equa": [f"{1 / v:.2f}" if v > 0 else "—" for v in sel.values()]}),
-                         hide_index=True, use_container_width=True)
+    from jdb import bets as B
+    groups: dict[str, list] = {}
+    for market, sel in res["markets"].items():
+        groups.setdefault(B.group_of(market), []).append((market, sel))
+    order = [g for g in B.MARKET_GROUPS if g in groups] + (["Marcatori"] if res.get("lambdas") else [])
+    order = list(dict.fromkeys(order))
+    if order:
+        tabs = st.tabs(order)
+        for tab, g in zip(tabs, order):
+            with tab:
+                if g == "Marcatori":
+                    show_scorers(match_id, res["lambdas"])
+                    continue
+                cols = st.columns(3)
+                for i, (market, sel) in enumerate(groups[g]):
+                    with cols[i % 3]:
+                        st.markdown(f"**{market}**")
+                        st.dataframe(pd.DataFrame({"esito": list(sel), "probabilità": [pct(v) for v in sel.values()],
+                                                   "quota equa": [f"{1 / v:.2f}" if v > 0 else "—" for v in sel.values()]}),
+                                     hide_index=True, use_container_width=True)
     if res["odds"]:
         st.markdown("**Confronto con le quote** (probabilità implicita senza margine del bookmaker)")
         od = pd.DataFrame(res["odds"])
@@ -171,6 +185,49 @@ def show_prediction(match_id: int):
     with st.expander("Dati usati, campione e dati mancanti"):
         st.json({"campione": res["sample"], "dati_mancanti": res["missing"]})
     st.caption(DISCLAIMER)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def cached_scorers(match_id: int, lambdas: tuple):
+    from jdb.models.players import scorers
+    return scorers(get_db(), match_id, lambdas)
+
+
+def squad_options(match_id: int) -> dict:
+    """Giocatori delle due squadre: dalla formazione se c'è, altrimenti da chi ha giocato negli ultimi 120 giorni."""
+    rows = q("""
+        WITH m AS (SELECT id, home_team_id, away_team_id, kickoff_utc FROM matches WHERE id=%s)
+        SELECT DISTINCT ON (pl.id) pl.id, pl.name, CASE WHEN x.team_id = m.home_team_id THEN 'casa' ELSE 'ospite' END AS side
+        FROM m JOIN (
+            SELECT lp.team_id, lp.player_id FROM lineup_players lp, m WHERE lp.match_id = m.id
+            UNION
+            SELECT ps.team_id, ps.player_id FROM player_match_stats ps JOIN matches mm ON mm.id = ps.match_id, m
+            WHERE ps.team_id IN (m.home_team_id, m.away_team_id) AND ps.minutes > 0
+              AND mm.kickoff_utc BETWEEN m.kickoff_utc - interval '120 days' AND m.kickoff_utc
+              AND NOT EXISTS (SELECT 1 FROM lineup_players z WHERE z.match_id = m.id)
+        ) x ON true JOIN players pl ON pl.id = x.player_id
+        ORDER BY pl.id""", (match_id,))
+    rows = rows.sort_values(["side", "name"]) if not rows.empty else rows
+    return {int(r.id): f"{r.name} ({r.side})" for r in rows.itertuples()}
+
+
+def show_scorers(match_id: int, lambdas):
+    res = cached_scorers(match_id, tuple(float(x) for x in lambdas))
+    st.caption(res["nota"] + ". Autogol esclusi; chi non entra in campo = giocata nulla (regola dei bookmaker).")
+    ps = res["giocatori"]
+    if not ps:
+        st.info("Servono statistiche dei giocatori delle ultime partite per stimare i marcatori.")
+        return
+    df = pd.DataFrame(ps)
+    show = df[["giocatore", "squadra", "ruolo", "gol_stagione", "minuti_attesi", "Marcatore", "Doppietta",
+               "Primo marcatore", "Ultimo marcatore", "Marcatore NO"]].copy()
+    show["quota equa (segna)"] = (1 / df["Marcatore"]).map(lambda x: f"{x:.2f}")
+    for c in ("Marcatore", "Doppietta", "Primo marcatore", "Ultimo marcatore", "Marcatore NO"):
+        show[c] = show[c].map(pct)
+    side = st.radio("Squadra", ["tutte", "casa", "ospite"], horizontal=True, key=f"sc_side{match_id}")
+    if side != "tutte":
+        show = show[show["squadra"] == side]
+    st.dataframe(show.head(30), hide_index=True, use_container_width=True)
 
 
 def show_match(match_id: int):
@@ -565,15 +622,26 @@ elif page == "Bet history":
                 st.markdown(f"**Selezione {i + 1}**")
                 a, b_, c, d, e = st.columns([3, 2, 1.3, 1, 1])
                 mid = a.selectbox("Partita", list(mlabels), format_func=mlabels.get, key=f"m{i}")
-                market = b_.selectbox("Mercato", list(B.MARKETS), key=f"k{i}")
+                market = b_.selectbox("Mercato", list(B.MARKETS), key=f"k{i}",
+                                      format_func=lambda k: f"{B.group_of(k)} · {k}")
                 opts = B.MARKETS[market]
-                sel = c.selectbox("Esito", opts, key=f"s{i}") if opts else c.text_input("Esito", key=f"s{i}")
-                line = d.number_input("Linea", min_value=0.0, value=2.5, step=0.5, key=f"l{i}") \
-                    if market in B.LINE_MARKETS else None
+                player_id = None
+                if market in B.PLAYER_MARKETS:
+                    plist = squad_options(mid) if mid is not None else {}
+                    if plist:
+                        player_id = c.selectbox("Giocatore", list(plist), format_func=plist.get, key=f"p{i}")
+                        sel = plist[player_id].split(" (")[0]
+                    else:
+                        sel = c.text_input("Giocatore", key=f"s{i}")
+                        st.caption("Scegli una partita del database per l'esito automatico del marcatore.")
+                else:
+                    sel = c.selectbox("Esito", opts, key=f"s{i}") if opts else c.text_input("Esito", key=f"s{i}")
+                line = d.number_input("Linea", value=float(B.DEFAULT_LINES.get(market, 2.5)), step=0.5,
+                                      key=f"l{i}_{market}") if market in B.LINE_MARKETS else None
                 odds = e.number_input("Quota", min_value=1.01, value=1.80, step=0.05, key=f"o{i}")
                 desc = None if mid is not None else st.text_input("Descrizione partita", key=f"d{i}")
                 sels.append({"match_id": mid, "description": desc, "market": market, "selection": sel,
-                             "line": line, "odds": odds})
+                             "line": line, "odds": odds, "player_id": player_id})
             note = st.text_input("Note")
             publish = st.checkbox("Pubblica sul canale Telegram", value=False, key="pub_new")
             if st.button("Salva giocata", type="primary"):
@@ -675,7 +743,7 @@ elif page == "Bet history":
                 st.dataframe(bk, use_container_width=True)
 
 elif page == "Betmaker":
-    from jdb.betmaker import PROFILES, build_slip, pick_for_match
+    from jdb.betmaker import GROUPS, PROFILES, build_slip, pick_for_match
     st.title("Betmaker")
     st.caption("Scegli le partite: per ognuna propone una giocata in base al modello selezionato a sinistra. "
                "Sono stime statistiche, non certezze. Gioca solo cifre che puoi permetterti di perdere.")
@@ -694,6 +762,9 @@ elif page == "Betmaker":
     c2.caption({"Prudente": "Mercati più sicuri (doppia chance, under/over, corner...), probabilità alte.",
                 "Equilibrato": "Tutti i mercati principali, probabilità tra 55% e 80%.",
                 "Aggressivo": "Anche esiti meno probabili e partite con pochi dati, quote più alte."}[profile])
+    groups_sel = st.multiselect("Tipi di mercato", list(GROUPS), default=list(GROUPS),
+                                help="Il Betmaker sceglie solo tra questi. Il profilo Prudente usa comunque solo i mercati più sicuri.")
+    allowed = set().union(*(GROUPS[g] for g in groups_sel)) if groups_sel else None
     from jdb import bankroll as BR
     bstat = BR.status(get_db())
     if bstat["stop_loss_raggiunto"]:
@@ -705,7 +776,7 @@ elif page == "Betmaker":
         with st.spinner("Calcolo le probabilità per ogni partita…"):
             for mid in chosen:
                 res = cached_prediction(int(mid), model)
-                picks.append(pick_for_match({**res, "label": labels[mid], "match_id": mid}, profile))
+                picks.append(pick_for_match({**res, "label": labels[mid], "match_id": mid}, profile, allowed))
         rows = []
         for p in picks:
             c = p.get("scelta")
@@ -797,6 +868,117 @@ elif page == "Betmaker":
                             st.error(err) if err else st.success("Pubblicata sul canale Telegram.")
                     except ValueError as err:
                         st.error(str(err))
+
+elif page == "Tipster":
+    from jdb import bets as B
+    from jdb import tipsters as T
+    st.title("Tipster")
+    st.caption("I pronostici di altri messi accanto ai nostri. J-pred e il nostro modello si aggiornano da soli "
+               "(ogni 6 ore); gli altri tipster li aggiungi tu. Dopo il fischio d'inizio un pronostico non si può "
+               "più cambiare, così il confronto è onesto.")
+    tab_up, tab_rank, tab_add, tab_list = st.tabs(["Prossime partite", "Classifica", "Aggiungi pronostico", "Tipster"])
+    with tab_up:
+        days = st.slider("Giorni", 1, 14, 7, key="tp_days")
+        rows = pd.DataFrame(T.upcoming_comparison(get_db(), days))
+        if rows.empty:
+            st.info("Ancora nessun pronostico per le prossime partite. J-pred e il modello arrivano col prossimo "
+                    "aggiornamento automatico; i tuoi tipster li aggiungi da 'Aggiungi pronostico'.")
+        else:
+            for mid_, g in rows.groupby("match_id", sort=False):
+                r0 = g.iloc[0]
+                st.markdown(f"**{pd.Timestamp(r0.kickoff_jst):%d/%m %H:%M}** · {r0.competition_code} · "
+                            f"**{r0.home_team} - {r0.away_team}**")
+                show = []
+                for r in g.itertuples():
+                    probs = "—" if pd.isna(r.p_home) else f"{float(r.p_home):.0%} / {float(r.p_draw):.0%} / {float(r.p_away):.0%}"
+                    line = "" if pd.isna(r.line) else f" {float(r.line):g}"
+                    show.append({"tipster": r.tipster, "pronostico": f"{r.market} {r.selection}{line}",
+                                 "1 / X / 2": probs,
+                                 "risultato": "—" if pd.isna(r.score_home) else f"{int(r.score_home)}-{int(r.score_away)}",
+                                 "gol attesi": "—" if pd.isna(r.xg_home) else f"{float(r.xg_home):.1f} - {float(r.xg_away):.1f}",
+                                 "quota": "—" if pd.isna(r.odds) else f"{float(r.odds):.2f}", "note": r.note or ""})
+                picks_1x2 = {x["pronostico"] for x in show if x["pronostico"].startswith("1X2")}
+                st.dataframe(pd.DataFrame(show), hide_index=True, use_container_width=True)
+                if len(picks_1x2) > 1:
+                    st.caption("⚠️ Pareri diversi sull'1X2: partita da guardare con attenzione.")
+    with tab_rank:
+        since = st.date_input("Dal", value=None, key="tp_since")
+        lb = pd.DataFrame(T.leaderboard(get_db(), since))
+        if lb.empty:
+            st.info("La classifica si riempie quando le partite con pronostici finiscono.")
+        else:
+            for c in ("% azzeccati", "ROI", "concordanza col modello"):
+                lb[c] = lb[c].map(lambda v: "—" if v is None or pd.isna(v) else f"{v:.1%}")
+            for c in ("Brier 1X2", "log loss 1X2"):
+                lb[c] = lb[c].map(lambda v: "—" if v is None or pd.isna(v) else f"{v:.3f}")
+            st.dataframe(lb, hide_index=True, use_container_width=True)
+            st.caption("Brier e log loss: più bassi = probabilità più precise (contano solo per chi pubblica le "
+                       "percentuali). ROI: alla quota indicata dal tipster o, per l'1X2, alla quota media dei "
+                       "bookmaker prima del fischio. Con meno di 50-100 pronostici le differenze sono soprattutto fortuna.")
+    with tab_add:
+        tl = q("SELECT id, name FROM tipsters WHERE active AND NOT auto ORDER BY name")
+        if tl.empty:
+            st.info("Prima aggiungi un tipster nella scheda 'Tipster'.")
+        else:
+            tmap = {int(r.id): r.name for r in tl.itertuples()}
+            up = q("""SELECT id, kickoff_jst, competition_code, home_team, away_team FROM v_matches
+                      WHERE status IN ('scheduled','tbd') AND kickoff_utc BETWEEN now() AND now() + interval '14 days'
+                      ORDER BY kickoff_utc""")
+            if up.empty:
+                st.info("Nessuna partita in programma nei prossimi 14 giorni.")
+            else:
+                mlab = {int(r.id): f"{pd.Timestamp(r.kickoff_jst):%d/%m %H:%M} · {r.competition_code} · "
+                                   f"{r.home_team} - {r.away_team}" for r in up.itertuples()}
+                c1, c2 = st.columns(2)
+                tid = c1.selectbox("Tipster", list(tmap), format_func=tmap.get)
+                mid = c2.selectbox("Partita", list(mlab), format_func=mlab.get)
+                c3, c4, c5, c6 = st.columns([3, 2, 1, 1])
+                markets = [m for m in B.MARKETS if m not in B.PLAYER_MARKETS and m != "Altro (esito manuale)"]
+                market = c3.selectbox("Mercato", markets, format_func=lambda k: f"{B.group_of(k)} · {k}", key="tp_m")
+                opts = B.MARKETS[market]
+                sel = c4.selectbox("Esito", opts, key="tp_s") if opts else c4.text_input("Esito (es. 2-1)", key="tp_s")
+                line = c5.number_input("Linea", value=float(B.DEFAULT_LINES.get(market, 2.5)), step=0.5,
+                                       key=f"tp_l_{market}") if market in B.LINE_MARKETS else None
+                odds = c6.number_input("Quota (facolt.)", min_value=0.0, value=0.0, step=0.05, key="tp_o")
+                probs = None
+                if market == "1X2" and st.checkbox("Ha pubblicato le percentuali 1X2 (es. voto WINNER)"):
+                    p1, px, p2 = st.columns(3)
+                    a_ = p1.number_input("% 1", 0.0, 100.0, 40.0)
+                    b_ = px.number_input("% X", 0.0, 100.0, 30.0)
+                    c_ = p2.number_input("% 2", 0.0, 100.0, 30.0)
+                    tot = a_ + b_ + c_
+                    probs = (a_ / tot, b_ / tot, c_ / tot) if tot > 0 else None
+                note = st.text_input("Note (es. link al post)", key="tp_note")
+                if st.button("Salva pronostico", type="primary"):
+                    try:
+                        ok = T.save_pick(get_db(), tid, mid, market, sel or None, line, probs, None, None,
+                                         odds if odds > 1 else None, note or None)
+                        get_db().commit()
+                        st.success("Salvato.") if ok else st.error("La partita è già iniziata.")
+                    except ValueError as err:
+                        st.error(str(err))
+    with tab_list:
+        tl = q("""SELECT t.id, t.name, t.kind, t.url, t.note, t.auto, t.active,
+                         count(p.id) AS pronostici FROM tipsters t LEFT JOIN tipster_picks p ON p.tipster_id = t.id
+                  GROUP BY t.id ORDER BY t.auto DESC, t.name""")
+        st.dataframe(tl.drop(columns=["id"]), hide_index=True, use_container_width=True)
+        st.markdown("**Nuovo tipster**")
+        with st.form("new_tipster"):
+            c1, c2 = st.columns(2)
+            name = c1.text_input("Nome (es. account X, canale YouTube, blog)")
+            kind = c2.selectbox("Tipo", ["persona", "sito", "pubblico"],
+                                help="'pubblico' = il voto della gente, es. le percentuali WINNER/toto")
+            url = st.text_input("Link")
+            note = st.text_input("Note")
+            if st.form_submit_button("Aggiungi"):
+                try:
+                    T.add_tipster(get_db(), name, kind, url or None, note or None)
+                    st.success("Aggiunto.")
+                    st.rerun()
+                except ValueError as err:
+                    st.error(str(err))
+        st.caption("In Giappone le scommesse sul calcio sono legali solo con toto e WINNER, quindi i \"tipster\" "
+                   "giapponesi sono soprattutto siti di pronostici, esperti di toto予想 e il voto del pubblico WINNER.")
 
 elif page == "Backtest":
     st.title("Backtest dei modelli")

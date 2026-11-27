@@ -60,6 +60,8 @@ class Settings:
     odds_enabled: bool = field(default_factory=lambda: _bool("ODDS_ENABLED", True))
     injuries_enabled: bool = field(default_factory=lambda: _bool("INJURIES_ENABLED", True))
     news_enabled: bool = field(default_factory=lambda: _bool("NEWS_ENABLED", True))
+    tipsters_enabled: bool = field(default_factory=lambda: _bool("TIPSTERS_ENABLED", True))
+    half_stats_enabled: bool = field(default_factory=lambda: _bool("HALF_STATS_ENABLED", True))
     transfers_enabled: bool = field(default_factory=lambda: _bool("TRANSFERS_ENABLED", True))
     transfers_per_run: int = field(default_factory=lambda: _int("TRANSFERS_PER_RUN", 2))
     store_raw: bool = field(default_factory=lambda: _bool("STORE_RAW", True))

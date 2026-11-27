@@ -20,7 +20,7 @@ def loaded():
     migrate(db)
     s = Settings(api_key="test", daily_budget=100000, live_reserve=0, min_interval_sec=0, backfill_from_year=2022,
                  odds_enabled=True, injuries_enabled=True, transfers_enabled=True,
-                 news_enabled=False)
+                 news_enabled=False, tipsters_enabled=False)
     world = FakeWorld()
     session = FakeSession(world)
     api = ApiFootball(db, s, session=session)
@@ -194,7 +194,7 @@ def test_live_and_budget(loaded):
 
 
 @pytest.mark.parametrize("page", ["Prossime partite", "Betmaker", "Partite", "Classifiche", "Squadre", "Arbitri",
-                                  "News", "Backtest", "Stato sistema", "Bet history"])
+                                  "News", "Backtest", "Stato sistema", "Bet history", "Tipster"])
 def test_dashboard_pages(loaded, page, monkeypatch):
     """Esegue ogni pagina della dashboard con un finto streamlit, contro il DB di test."""
     import runpy
@@ -381,7 +381,7 @@ def test_bets_settlement(loaded):
         db.exec("UPDATE matches SET status='scheduled' WHERE id=%s", (fut,))
     assert B.normalize_pick("Over/Under 2.5", "Over") == ("Over/Under", "Over", 2.5)
     assert B.normalize_pick("Calci d'angolo (totale)", "Under 9.5") == ("Calci d'angolo (totale)", "Under", 9.5)
-    assert B.normalize_pick("Gol primo tempo", "Over 0.5") == ("Gol primo tempo", "Over", 0.5)
+    assert B.normalize_pick("Gol primo tempo", "Over 0.5") == ("Over/Under 1° tempo", "Over", 0.5)
 
 
 def test_bankroll_clv_shin():
@@ -489,3 +489,105 @@ def test_telegram_notifications(loaded):
     db.exec("UPDATE matches SET status='scheduled', kickoff_utc=now() + interval '50 minutes' WHERE id=%s", (mid,))
     assert notify_lineups(db, tg) == 1 and "Formazioni ufficiali" in Sess.sent[-1][1]["text"]
     db.exec("UPDATE matches SET status='finished', kickoff_utc=kickoff_utc - interval '5 years' WHERE id=%s", (mid,))
+
+
+def test_half_stats_and_scorers(loaded):
+    db, world, *_ = loaded
+    from jdb import ingest
+    from jdb.db import source_id
+    from jdb.models.players import scorers
+    src = source_id(db, "api_football")
+    m = db.one("""SELECT m.id, e.external_id FROM matches m JOIN external_ids e ON e.entity_type='match'
+                  AND e.entity_id=m.id WHERE m.has_team_stats ORDER BY m.id DESC LIMIT 1""")
+    item = world.fixtures[int(m["external_id"])]
+    payload = {"response": [{"team": {"id": item["teams"][side]["id"]},
+                             "statistics": [{"type": "Corner Kicks", "value": 7}],
+                             "statistics_1h": [{"type": "Corner Kicks", "value": 3}, {"type": "Total Shots", "value": 4}],
+                             "statistics_2h": [{"type": "Corner Kicks", "value": 4}, {"type": "Total Shots", "value": 5}]}
+                            for side in ("home", "away")]}
+    assert ingest.ingest_half_stats(db, src, m["id"], payload) == 4
+    assert db.val("SELECT count(*) FROM team_match_stats WHERE match_id=%s AND period IN ('1H','2H')", (m["id"],)) == 4
+    db.commit()
+    last = db.val("SELECT id FROM matches WHERE status='finished' AND has_lineups ORDER BY kickoff_utc DESC LIMIT 1")
+    res = scorers(db, last, (1.4, 1.1))
+    ps = res["giocatori"]
+    assert {p["ruolo"] for p in ps} <= {"titolare", "panchina"} and "ufficiali" in res["nota"]
+    db.exec("CREATE TEMP TABLE lp_bak AS SELECT * FROM lineup_players WHERE match_id=%s", (last,))
+    db.exec("DELETE FROM lineup_players WHERE match_id=%s", (last,))
+    res2 = scorers(db, last, (1.4, 1.1))
+    db.exec("INSERT INTO lineup_players SELECT * FROM lp_bak")
+    db.commit()
+    assert res2["giocatori"] and "non ancora" in res2["nota"]
+    assert ps and all(0 < p["Marcatore"] < 1 and p["Doppietta"] < p["Marcatore"] for p in ps)
+    assert sum(p["gol_attesi"] for p in ps) < 1.4 + 1.1 + 0.5     # la somma resta vicina ai gol attesi
+    assert all(p["pos"] != "G" for p in ps)
+
+
+def test_player_bet_settles(loaded):
+    db, *_ = loaded
+    from jdb import bets as B
+    g = db.one("""SELECT e.match_id, e.player_id FROM match_events e JOIN matches m ON m.id=e.match_id
+                  WHERE e.kind='goal' AND m.status='finished' AND m.has_lineups ORDER BY e.match_id DESC LIMIT 1""")
+    bid = B.add_bet(db, 1, [{"match_id": g["match_id"], "market": "Marcatore", "selection": "X",
+                             "player_id": g["player_id"], "odds": 3.0}])
+    assert db.val("SELECT status FROM bets WHERE id=%s", (bid,)) == "won"
+    other = db.val("""SELECT player_id FROM lineup_players WHERE match_id=%s AND is_starter AND player_id<>%s
+                      AND player_id NOT IN (SELECT player_id FROM match_events WHERE match_id=%s AND kind='goal'
+                                            AND player_id IS NOT NULL) LIMIT 1""",
+                   (g["match_id"], g["player_id"], g["match_id"]))
+    bid2 = B.add_bet(db, 1, [{"match_id": g["match_id"], "market": "Marcatore", "selection": "X",
+                              "player_id": other, "odds": 3.0}])
+    assert db.val("SELECT status FROM bets WHERE id=%s", (bid2,)) == "lost"
+    bid3 = B.add_bet(db, 1, [{"match_id": g["match_id"], "market": "Multigol", "selection": "0-9", "odds": 1.1}])
+    assert db.val("SELECT status FROM bets WHERE id=%s", (bid3,)) == "won"
+
+
+class _Resp:
+    def __init__(self, text):
+        self.text = text
+
+    def raise_for_status(self):
+        pass
+
+
+def test_tipsters_flow(loaded):
+    db, *_ = loaded
+    from jdb import tipsters as T
+    up = db.one("""SELECT vm.id, vm.home_team, vm.away_team, (vm.kickoff_utc AT TIME ZONE 'Asia/Tokyo')::date AS d
+                   FROM v_matches vm WHERE vm.status='scheduled' AND vm.kickoff_utc > now() ORDER BY vm.kickoff_utc LIMIT 1""")
+    fin = db.one("""SELECT vm.id, vm.reg_home, vm.reg_away FROM v_matches vm WHERE vm.status='finished'
+                    ORDER BY vm.kickoff_utc DESC LIMIT 1""")
+    # le squadre finte non hanno nomi giapponesi: si collegano con un alias, come farebbe l'utente
+    from jdb.ingest import add_alias
+    hid, aid = db.one("SELECT home_team_id, away_team_id FROM matches WHERE id=%s", (up["id"],)).values()
+    add_alias(db, "team", hid, "テストA")
+    add_alias(db, "team", aid, "テストB")
+    db.commit()
+    d = up["d"]
+    page = (f"<div>J1 第1節 {d.year}年{d.month}月{d.day}日 14時00分</div><p>ホームテストA対アウェイテストB</p>"
+            "<p>ホーム 50％引き分け 30％アウェイ 20％</p><p>予想スコア 1－0</p>"
+            "<div>J1 第1節 2026年1月1日</div><p>ホームどこか対アウェイ不明</p><p>ホーム 40％引き分け 30％アウェイ 30％</p>")
+
+    class Sess:
+        def get(self, url, headers=None, timeout=None):
+            return _Resp(page if url.endswith("bu=1") else "")
+    st = T.fetch_jpred(db, Sess(), pause=0)
+    if db.val("SELECT kickoff_utc > now() FROM matches WHERE id=%s", (up["id"],)):
+        assert st["salvati"] == 1 and len(st["non_collegati"]) == 1
+    jp = T.tipster_id(db, T.JPRED)
+    assert db.val("SELECT selection FROM tipster_picks WHERE tipster_id=%s AND match_id=%s", (jp, up["id"])) == "1"
+    # un tipster inserito a mano su una partita già giocata (consentito solo forzando: è uno storico)
+    tid = T.add_tipster(db, "Tipster di prova", "persona", "https://x.com/prova")
+    T.save_pick(db, tid, fin["id"], "1X2", "1", odds=2.0, only_before_kickoff=False)
+    T.save_pick(db, tid, fin["id"], "Over/Under", "Over", line=2.5, odds=1.9, only_before_kickoff=False)
+    assert not T.save_pick(db, tid, fin["id"], "Gol/NoGol", "Gol")           # dopo il fischio: rifiutato
+    T.save_pick(db, jp, fin["id"], "1X2", None, probs=(0.2, 0.3, 0.5), only_before_kickoff=False)
+    db.commit()
+    T.settle_picks(db)
+    res = "1" if fin["reg_home"] > fin["reg_away"] else "X" if fin["reg_home"] == fin["reg_away"] else "2"
+    st1 = db.val("SELECT status FROM tipster_picks WHERE tipster_id=%s AND match_id=%s AND market='1X2'", (tid, fin["id"]))
+    assert st1 == ("won" if res == "1" else "lost")
+    lb = {r["tipster"]: r for r in T.leaderboard(db)}
+    assert lb["Tipster di prova"]["pronostici"] == 2 and lb["Tipster di prova"]["giocate con quota"] == 2
+    assert lb[T.JPRED]["Brier 1X2"] is not None
+    assert len(T.upcoming_comparison(db)) >= 1

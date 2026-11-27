@@ -231,3 +231,24 @@ Nella scheda Formazioni i titolari sono disegnati sul campo secondo il modulo.
 3. Avvia la dashboard con doppio clic su **`avvia_dashboard_telefono.bat`**: ti mostra l'indirizzo da aprire sul telefono.
 
 Tailscale crea una rete privata tra i tuoi dispositivi: nessun altro può raggiungere la dashboard. Per l'uso normale sul PC c'è **`avvia_dashboard.bat`**.
+
+### Mercati (oltre 60 per partita)
+Dallo stesso modello dei gol escono tutti i mercati, quindi sono coerenti tra loro:
+- **Esito**: 1X2, doppia chance, handicap 1X2 (-2, -1, +1, +2), parziale/finale, risultato esatto.
+- **Gol**: Over/Under da 0.5 a 4.5, Gol/NoGol, multigol (1-2 … 7+), entrambe segnano almeno 2 o 3, prima e ultima squadra a segnare.
+- **Squadre**: casa/ospite segna, Over/Under e multigol di squadra, segna in entrambi i tempi.
+- **Tempi**: 1X2, Over/Under, Gol/NoGol e multigol del 1° e del 2° tempo, chi segna nel tempo, gol in entrambi i tempi, tempo con più gol.
+- **Corner**: totali, per squadra, 1° e 2° tempo, 1X2 corner, almeno N corner in entrambi i tempi.
+- **Marcatori** (scheda "Marcatori" del pronostico): segna sì/no anche se entra dalla panchina, doppietta, primo e ultimo marcatore. Prima delle formazioni i minuti sono stimati dalle ultime partite; quando escono le formazioni si usano titolari e panchina.
+
+I tempi si stimano dividendo i gol attesi tra 1° e 2° tempo con la quota reale del campionato; i corner per tempo usano le statistiche per tempo (scaricate in automatico per le partite recenti, 1 richiesta a partita) e, finché non ce ne sono abbastanza, una quota media del 47% nel 1° tempo (lo dice la dashboard).
+
+Nel Bet history tutti questi mercati si chiudono da soli. Regole: risultato ai 90' più recupero; autogol esclusi dai marcatori; giocatore che non entra in campo = selezione nulla; se un dato manca (es. eventi incompleti) la selezione resta "da confermare" e la chiudi tu.
+
+### Tipster
+Pagina **Tipster**: i pronostici di altri accanto ai nostri, con classifica (percentuale azzeccata, Brier, ROI alla quota media dei bookmaker, concordanza col modello).
+- **J-pred** (predict.ropi.jp, sito giapponese di pronostici J1/J2/J3): scaricato in automatico ogni 6 ore, 2 pagine per volta.
+- **Samurai DB (modello)**: il nostro pronostico salvato nello stesso momento, per un confronto alla pari.
+- **Altri tipster** (account X/YouTube, blog toto予想, percentuali del voto WINNER): li aggiungi tu dalla dashboard. Dopo il fischio d'inizio non si possono più inserire né cambiare.
+
+Se una partita di J-pred non si collega (nome giapponese sconosciuto), compare nello Stato sistema; collegala con `python -m jdb alias-jp "大宮" ID_SQUADRA` (l'ID lo trovi con `python -m jdb teams omiya`). Per scaricare subito: `python -m jdb tipsters`. Per spegnere la funzione: variabile `TIPSTERS_ENABLED=false`.

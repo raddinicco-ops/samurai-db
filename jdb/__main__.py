@@ -14,6 +14,8 @@
   telegram-chatid         mostra il tuo chat_id (dopo aver scritto /start al bot)
   telegram-test           invia un messaggio di prova
   unblock                 riprova le stagioni bloccate dal piano API (dopo un cambio di piano)
+  tipsters                scarica subito i pronostici di J-pred e salva quelli del modello
+  alias-jp "大宮" TEAM_ID  collega un nome giapponese di J-pred a una squadra (se non si collega da solo)
 """
 from __future__ import annotations
 
@@ -173,6 +175,16 @@ def main(argv=None) -> int:
         db.exec("DELETE FROM sync_state WHERE key = 'plan_blocked'")
         db.commit()
         print("Stagioni sbloccate: al prossimo aggiornamento verranno riprovate.")
+    elif a.cmd == "tipsters":
+        from . import tipsters as T
+        print(json.dumps(T.fetch_jpred(db), indent=2, ensure_ascii=False, default=str))
+        print("modello:", T.save_model_picks(db), "pronostici salvati")
+        print("chiusi:", T.settle_picks(db))
+    elif a.cmd == "alias-jp":
+        from .ingest import add_alias
+        add_alias(db, "team", int(a.args[1]), a.args[0])
+        db.commit()
+        print("alias aggiunto")
     elif a.cmd == "teams":
         f = f"%{a.args[0]}%" if a.args else "%"
         for r in db.q("SELECT id, name FROM teams WHERE name ILIKE %s ORDER BY name", (f,)):
